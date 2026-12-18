@@ -110,5 +110,5 @@ inline DWORD idleTime() {
     return GetLastInputInfo(&i) ? GetTickCount() - i.dwTime : 0;
 }
 inline void warn(const Str& s) {
-    MessageBoxW(nullptr, s.c_str(), L"LogiBatteryTray v2.1", MB_OK | MB_ICONWARNING);
+    MessageBoxW(nullptr, s.c_str(), L"LogiBatteryTray v2.2", MB_OK | MB_ICONWARNING);
 }

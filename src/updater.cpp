@@ -196,7 +196,7 @@ struct GitHubSession {
     Internet session, connection;
     GitHubSession() {
         auto open = [](DWORD proxy) {
-            return Internet(WinHttpOpen(L"LogiBatteryTray/2.1", proxy, WINHTTP_NO_PROXY_NAME,
+            return Internet(WinHttpOpen(L"LogiBatteryTray/2.2", proxy, WINHTTP_NO_PROXY_NAME,
                                         WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
         };
         session = open(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);

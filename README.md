@@ -40,10 +40,10 @@
 
 ```powershell
 # 输出本机 HID++ 设备探测与耗时日志（公开分享前请检查设备标识）
-.\build\LogiBatteryTray_v2.1.exe --probe | Out-Host
+.\build\LogiBatteryTray_v2.2.exe --probe | Out-Host
 
 # 导出全套皮肤与状态对比预览图
-Start-Process .\build\LogiBatteryTray_v2.1.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
+Start-Process .\build\LogiBatteryTray_v2.2.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
 ```
 
 ## 许可证

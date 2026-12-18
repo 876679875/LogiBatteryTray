@@ -233,8 +233,8 @@ bool SingleInstance::acquire() {
     }
     message += L"\n\n是：关闭旧版、迁移设置，删除列出的旧程序和已迁移的旧设置。\n否：关闭旧版并迁移设置，保"
                L"留所有旧文件。\n取消：不更改旧版。";
-    message += owned && !running ? L"继续启动 v2.1。" : L"退出本次启动。";
-    int choice = MessageBoxW(nullptr, message.c_str(), L"升级到 LogiBatteryTray v2.1",
+    message += owned && !running ? L"继续启动 v2.2。" : L"退出本次启动。";
+    int choice = MessageBoxW(nullptr, message.c_str(), L"升级到 LogiBatteryTray v2.2",
                              MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
     if (choice != IDYES && choice != IDNO)
         return owned && !running;

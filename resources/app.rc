@@ -6,8 +6,8 @@ LANGUAGE LANG_NEUTRAL,SUBLANG_NEUTRAL
 IDI_APP ICON "assets\\app.ico"
 1 RT_MANIFEST "resources\\app.manifest"
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,2,0,0
+PRODUCTVERSION 2,2,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "FileDescription", "LogiBatteryTray\0"
-   VALUE "FileVersion", "2.1.0.0\0"
+   VALUE "FileVersion", "2.2.0.0\0"
    VALUE "InternalName", "LogiBatteryTray\0"
-   VALUE "OriginalFilename", "LogiBatteryTray_v2.1.exe\0"
+   VALUE "OriginalFilename", "LogiBatteryTray_v2.2.exe\0"
    VALUE "ProductName", "LogiBatteryTray\0"
-   VALUE "ProductVersion", "2.1\0"
+   VALUE "ProductVersion", "2.2\0"
   END
  END
  BLOCK "VarFileInfo"
@@ -39,7 +39,7 @@ END
 #define CARD "STATIC", NOT WS_VISIBLE
 IDD_APPEARANCE DIALOGEX 0,0,424,356
 STYLE DLGSTYLE
-CAPTION "外观与颜色设置  ·  LogiBatteryTray v2.1"
+CAPTION "外观与颜色设置  ·  LogiBatteryTray v2.2"
 FONT 9,"Microsoft YaHei UI"
 BEGIN
  CONTROL "任务栏实时预览",IDC_CARD_PREVIEW,CARD,10,8,404,75

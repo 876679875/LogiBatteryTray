@@ -256,22 +256,28 @@ class Controller {
             alerts.delivered(ids);
     }
     bool balloon(const Str& title, const Str& message) {
-        if (icons.empty()) {
-            if (!temporary)
-                temporary = std::make_unique<TrayIcon>(w, 0x7000);
-            if (!temporary->show(appIcon(), L"LogiBatteryTray")) {
-                temporary.reset();
-                return false;
-            }
-            SetTimer(w, Balloon, 30000, nullptr);
-        }
+        const bool create = icons.empty() && !temporary;
+        if (create)
+            temporary = std::make_unique<TrayIcon>(w, 0x7000);
         auto data = (icons.empty() ? temporary : icons.front())->data;
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
         data.hBalloonIcon = appIcon();
         wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(data.szInfo, message.c_str(), _TRUNCATE);
-        return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
+        if (!icons.empty())
+            return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
+
+        // Explorer can drop a separate balloon sent immediately after adding the icon.
+        data.uFlags |= NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.hIcon = data.hBalloonIcon;
+        wcscpy_s(data.szTip, L"LogiBatteryTray");
+        if (!Shell_NotifyIconW(create ? NIM_ADD : NIM_MODIFY, &data)) {
+            temporary.reset();
+            return false;
+        }
+        SetTimer(w, Balloon, 30000, nullptr);
+        return true;
     }
     void scheduleUpdates() {
         if (s.AutoCheckUpdates) {
@@ -327,7 +333,7 @@ class Controller {
                 if (result.status == UpdateCheckResult::Error)
                     warn(result.error);
                 else if (!availableUpdate)
-                    MessageBoxW(w, L"当前已是最新版本 (v2.1)。", title, MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(w, L"当前已是最新版本 (v2.2)。", title, MB_OK | MB_ICONINFORMATION);
                 else {
                     Str prompt = L"发现新版本 " + availableUpdate->tag;
                     if (!availableUpdate->notes.empty())
@@ -430,7 +436,7 @@ class Controller {
         add(root, updateJob ? 0u : CheckUpdates, L"检查更新...");
         add(root, AutoUpdates, L"自动检查更新（每 6 小时）", s.AutoCheckUpdates);
         separator(root);
-        add(root, 0, L"LogiBatteryTray v2.1");
+        add(root, 0, L"LogiBatteryTray v2.2");
         add(root, Quit, L"退出");
         UINT id = track(w, root, point);
         bool save = true;
@@ -599,6 +605,7 @@ class Controller {
     }
     LRESULT dispatch(UINT msg, WPARAM wp, LPARAM lp) {
         if (taskbarCreated && msg == taskbarCreated) {
+            temporary.reset();
             paint();
             return 0;
         }
