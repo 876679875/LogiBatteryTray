@@ -73,7 +73,7 @@ std::optional<Version> parseVersion(View text) {
 }
 
 namespace {
-constexpr View repository = L"ck0119/LogiBatteryTray";
+constexpr View repository = L"876679875/LogiBatteryTray";
 const Str releases = L"https://github.com/" + Str(repository) + L"/releases/";
 const Str manifestUrl = releases + L"latest/download/update.json";
 const Str downloadPrefix = releases + L"download/";

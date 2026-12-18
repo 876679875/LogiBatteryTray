@@ -26,7 +26,7 @@ void updaterTest() {
 
     const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.2.exe";
     const std::string valid = R"({"version":"2.2.0.0","tag":"v2.2","file":")" + file +
-        R"(","url":"https://github.com/ck0119/LogiBatteryTray/releases/download/v2.2/)" + file +
+        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.2/)" + file +
         R"(","sha256":")" + sha + R"(","notes":"修复\n\u66f4新"})";
     auto change = [&](const std::string& key, const std::string& value) {
         auto copy = valid;
@@ -35,7 +35,7 @@ void updaterTest() {
     auto release = parseUpdateManifest(valid, local);
     assert(release && release->version == newer && release->tag == L"v2.2" &&
            release->notes == L"修复\n更新" && release->sha256 == Str(64, L'a'));
-    assert(parseUpdateManifest(change("github.com/ck0119", "GitHub.COM/CK0119"), local));
+    assert(parseUpdateManifest(change("github.com/876679875/LogiBatteryTray", "GitHub.COM/876679875/logibatterytray"), local));
     auto noNotes = parseUpdateManifest(valid.substr(0, valid.find(",\"notes\"")) + "}", local);
     assert(noNotes && noNotes->notes.empty());
     assert(!parseUpdateManifest(valid, newer) && !parseUpdateManifest(valid, Version{3, 0}));
@@ -52,7 +52,7 @@ void updaterTest() {
     for (auto bad : {"http://github.com", "https://github.com.evil", "https://github.com@evil",
                      "https://example.com", "https://github.com ", "https://github.com\\t"})
         reject(change("https://github.com", bad));
-    reject(change("ck0119", "other"));
+    reject(change("876679875", "other"));
     reject(change("download/v2.2/", "download/v2.3/"));
     reject(change(file, "LogiBatteryTray_v2.3.exe"));
     reject(change("LogiBatteryTray/releases", "OtherRepo/releases"));

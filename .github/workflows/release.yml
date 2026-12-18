@@ -40,7 +40,7 @@ jobs:
             version = $version
             tag = $tag
             file = $file
-            url = "https://github.com/ck0119/LogiBatteryTray/releases/download/$tag/$file"
+            url = "https://github.com/876679875/LogiBatteryTray/releases/download/$tag/$file"
             sha256 = $hash
             notes = $notes
           }
