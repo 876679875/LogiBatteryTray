@@ -21,8 +21,9 @@ int CALLBACK enumerateFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD, LPAR
     return 1;
 }
 struct Dialog {
-    HWND owner, w{};
+    HWND notifyOwner, w{};
     Settings& s;
+    Dialog(HWND owner, Settings& settings) : notifyOwner(owner), s(settings) {}
     bool syncing = true;
     COLORREF custom[16]{};
     ui::DialogUi view;
@@ -76,7 +77,7 @@ struct Dialog {
         if (syncing)
             return;
         if (id == IDOK || id == IDCANCEL) {
-            EndDialog(w, id);
+            DestroyWindow(w);
             return;
         }
         if (ui::isBackdrop(id) && code == BN_CLICKED) {
@@ -148,7 +149,7 @@ struct Dialog {
         } else
             return;
         redraw();
-        SendMessageW(owner, WM_SETTINGS_CHANGED, 0, 0);
+        SendMessageW(notifyOwner, WM_SETTINGS_CHANGED, WPARAM(w), 0);
     }
     void draw(const DRAWITEMSTRUCT& item) const {
         int id = int(item.CtlID);
@@ -162,16 +163,23 @@ struct Dialog {
     }
 };
 INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    auto d = reinterpret_cast<Dialog*>(GetWindowLongPtrW(w, DWLP_USER));
+    auto d = ui::dialogState<Dialog>(w, msg, lp);
     if (msg == WM_INITDIALOG) {
-        d = reinterpret_cast<Dialog*>(lp);
         d->w = w;
-        SetWindowLongPtrW(w, DWLP_USER, lp);
         d->init();
         return TRUE;
     }
     if (!d)
         return FALSE;
+    if (msg == WM_CLOSE) {
+        DestroyWindow(w);
+        return TRUE;
+    }
+    if (msg == WM_SYNC_SETTINGS) {
+        d->refresh();
+        d->redraw();
+        return TRUE;
+    }
     if (msg == WM_COMMAND) {
         d->command(LOWORD(wp), HIWORD(wp));
         return TRUE;
@@ -183,7 +191,6 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return d->view.message(msg, wp, lp);
 }
 } // namespace
-void appearanceDialog(HWND owner, Settings& s) {
-    Dialog d{owner, nullptr, s};
-    DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_APPEARANCE), owner, proc, LPARAM(&d));
+HWND openAppearanceDialog(HWND owner, Settings& s, HWND existing) {
+    return ui::openDialog<Dialog>(existing, IDD_APPEARANCE, proc, owner, s);
 }

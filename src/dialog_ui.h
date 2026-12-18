@@ -1,7 +1,40 @@
 #pragma once
 #include "renderer.h"
 
+constexpr UINT WM_SYNC_SETTINGS = WM_APP + 11, WM_DIALOG_CLOSED = WM_APP + 12;
+
 namespace ui {
+template <class State, class... Args>
+HWND openDialog(HWND existing, int resource, DLGPROC proc, Args&&... args) {
+    if (IsWindow(existing)) {
+        SendMessageW(existing, WM_SYNC_SETTINGS, 0, 0);
+        if (IsIconic(existing))
+            ShowWindow(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+        return existing;
+    }
+    // WM_INITDIALOG takes ownership only if creation gets that far.
+    auto state = std::make_unique<State>(std::forward<Args>(args)...);
+    HWND w = CreateDialogParamW(instance(), MAKEINTRESOURCEW(resource), nullptr, proc, LPARAM(&state));
+    if (w)
+        ShowWindow(w, SW_SHOW);
+    return w;
+}
+template <class State> State* dialogState(HWND w, UINT msg, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        auto state = reinterpret_cast<std::unique_ptr<State>*>(lp)->release();
+        SetWindowLongPtrW(w, DWLP_USER, LONG_PTR(state));
+        return state;
+    }
+    auto state = reinterpret_cast<State*>(GetWindowLongPtrW(w, DWLP_USER));
+    if (msg == WM_NCDESTROY && state) {
+        SetWindowLongPtrW(w, DWLP_USER, 0);
+        SendMessageW(state->notifyOwner, WM_DIALOG_CLOSED, WPARAM(w), 0);
+        delete state;
+        return nullptr;
+    }
+    return state;
+}
 using namespace Gdiplus;
 constexpr COLORREF canvas = RGB(243, 245, 248), white = RGB(255, 255, 255);
 constexpr COLORREF primary = RGB(31, 41, 55), muted = RGB(107, 114, 128);

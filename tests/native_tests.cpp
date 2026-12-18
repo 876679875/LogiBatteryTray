@@ -1,19 +1,24 @@
 #include "renderer.h"
 #include "dialog_ui.h"
+#include "appearance_dialog.h"
+#include "device_manager_dialog.h"
+#include "taskbar_bar.h"
 #include "updater.h"
 #include "tray_app.h"
 #include "upgrade_manager.h"
+#include <imm.h>
+#pragma comment(lib, "imm32.lib")
 #include <cassert>
 #include <fstream>
 #include <iostream>
 
 void updaterTest() {
-    constexpr Version local{2, 2}, newer{2, 3};
+    constexpr Version local{2, 3}, newer{2, 4};
     assert(currentVersion() == local && productVersion(exePath()) == currentVersion());
-    for (auto text : {L"2.3", L"v2.3.0", L"V2.3.0.0"})
+    for (auto text : {L"2.4", L"v2.4.0", L"V2.4.0.0"})
         assert(parseVersion(text) == newer);
     assert((parseVersion(L"65535.0.17.65535") == Version{65535, 0, 17, 65535}));
-    assert(parseVersion(L"2.2.0.1") > local && parseVersion(L"2.2.1") > parseVersion(L"2.2.0.65535"));
+    assert(parseVersion(L"2.3.0.1") > local && parseVersion(L"2.3.1") > parseVersion(L"2.3.0.65535"));
     for (auto text : {L"", L"v", L"1", L".1", L"1.", L"1..0", L"1.2.", L"1.2.3.4.", L"1.2.3.4.5",
                       L"vV1.2", L"1.2a", L"1.2-beta", L" 1.2", L"1.2 ", L"+1.2", L"1.-2", L"65536.1",
                       L"0.65536", L"0.1.65536", L"0.1.2.65536", L"1.9999999999999999999999"})
@@ -24,16 +29,16 @@ void updaterTest() {
     assert(sha256Hex(large.data(), large.size()) ==
            L"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 
-    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.3.exe";
-    const std::string valid = R"({"version":"2.3.0.0","tag":"v2.3","file":")" + file +
-        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.3/)" + file +
+    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.4.exe";
+    const std::string valid = R"({"version":"2.4.0.0","tag":"v2.4","file":")" + file +
+        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.4/)" + file +
         R"(","sha256":")" + sha + R"(","notes":"修复\n\u66f4新"})";
     auto change = [&](const std::string& key, const std::string& value) {
         auto copy = valid;
         return copy.replace(copy.find(key), key.size(), value);
     };
     auto release = parseUpdateManifest(valid, local);
-    assert(release && release->version == newer && release->tag == L"v2.3" &&
+    assert(release && release->version == newer && release->tag == L"v2.4" &&
            release->notes == L"修复\n更新" && release->sha256 == Str(64, L'a'));
     assert(parseUpdateManifest(change("github.com/876679875/LogiBatteryTray", "GitHub.COM/876679875/logibatterytray"), local));
     auto noNotes = parseUpdateManifest(valid.substr(0, valid.find(",\"notes\"")) + "}", local);
@@ -43,9 +48,9 @@ void updaterTest() {
     reject("{}");
     reject(valid + "x");
     reject(valid + std::string(256 * 1024, ' '));
-    reject(change("2.3.0.0", "2.x"));
-    reject(change("{", R"({"version":"2.3",)"));
-    reject(change(R"("tag":"v2.3")", R"("tag":null)"));
+    reject(change("2.4.0.0", "2.x"));
+    reject(change("{", R"({"version":"2.4",)"));
+    reject(change(R"("tag":"v2.4")", R"("tag":null)"));
     reject(change(R"("notes":)", R"("notes":5,"other":)"));
     for (auto key : {"version", "tag", "file", "url", "sha256"})
         reject(change(key, "missing"));
@@ -53,14 +58,14 @@ void updaterTest() {
                      "https://example.com", "https://github.com ", "https://github.com\\t"})
         reject(change("https://github.com", bad));
     reject(change("876679875", "other"));
-    reject(change("download/v2.3/", "download/v2.4/"));
-    reject(change(file, "LogiBatteryTray_v2.4.exe"));
+    reject(change("download/v2.4/", "download/v2.5/"));
+    reject(change(file, "LogiBatteryTray_v2.5.exe"));
     reject(change("LogiBatteryTray/releases", "OtherRepo/releases"));
     for (auto bad : {"../", ".%2e/", "%2E%2E/", "a b/", "\\n", "\\u0000", "\\u007f", "\\\\", "?"})
         reject(change("download/", std::string("download/") + bad));
     for (auto bad : {"../LogiBatteryTray_v2.exe", "LogiBatteryTray_v..exe", "LogiBatteryTray_v1/2.exe",
                      "LogiBatteryTray_v1\\\\2.exe", "LogiBatteryTray_vC:2.exe", "LogiBatteryTray_v1:2.exe",
-                     "LogiBatteryTray_v.exe", "Other_v2.3.exe", "LogiBatteryTray_v2.exe.bat"}) {
+                     "LogiBatteryTray_v.exe", "Other_v2.4.exe", "LogiBatteryTray_v2.exe.bat"}) {
         auto bytes = change(file, bad);
         bytes.replace(bytes.rfind(file), file.size(), bad);
         reject(bytes);
@@ -256,6 +261,61 @@ void grammarTest() {
     auto literal = Settings::parse(R"({"PrimaryDeviceId":"a\\u0000b"})");
     assert(literal && literal->PrimaryDeviceId == L"a\\u0000b");
 }
+void deletePinnedTest() {
+    Str dir = folder(exePath()) + L"cleanup-test-" + std::to_wstring(GetCurrentProcessId());
+    assert(CreateDirectoryW(dir.c_str(), nullptr));
+    Str path = dir + L"\\old.exe";
+    auto create = [&] {
+        Handle writer(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr));
+        assert(writer);
+    };
+    auto gone = [&] {
+        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+               GetLastError() == ERROR_FILE_NOT_FOUND;
+    };
+    create();
+    assert(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+    auto reader = upgrade::openFile(path, GENERIC_READ);
+    auto pin = upgrade::openFile(path, GENERIC_READ);
+    assert(reader && pin && upgrade::deletePinned(path, pin, 1, 0) && !pin);
+    reader = {};
+    assert(gone());
+
+    create();
+    pin = upgrade::openFile(path, GENERIC_READ);
+    assert(pin && !upgrade::openFile(path, GENERIC_WRITE));
+    Str dll = dir + L"\\LogiBatteryTray.dll";
+    assert(CopyFileW(path.c_str(), dll.c_str(), TRUE));
+    assert(!upgrade::deletePinned(path, pin, 1, 0) && pin);
+    assert(DeleteFileW(dll.c_str()));
+    auto blocker = upgrade::openFile(path, GENERIC_READ, FILE_SHARE_READ);
+    assert(blocker && !upgrade::deletePinned(path, pin, 2, 10) && pin);
+    upgrade::deferDelete(path, std::move(pin));
+    Sleep(1100);
+    assert(!gone());
+    blocker = {};
+    for (int i = 0; i < 100 && !gone(); ++i)
+        Sleep(50);
+    assert(gone());
+    create();
+    blocker = upgrade::openFile(path, GENERIC_READ, FILE_SHARE_READ);
+    pin = upgrade::openFile(path, GENERIC_READ);
+    assert(blocker && pin);
+    upgrade::deferDelete(path, std::move(pin));
+    upgrade::stopCleanup();
+    blocker = {};
+    assert(DeleteFileW(path.c_str()));
+    // Replacing a pathname must never redirect deletion to the new file.
+    create();
+    pin = upgrade::openFile(path, GENERIC_READ);
+    Str renamed = dir + L"\\renamed.exe";
+    assert(pin && MoveFileW(path.c_str(), renamed.c_str()));
+    create();
+    assert(upgrade::deletePinned(path, pin, 1, 0));
+    assert(GetFileAttributesW(renamed.c_str()) == INVALID_FILE_ATTRIBUTES);
+    assert(DeleteFileW(path.c_str()) && RemoveDirectoryW(dir.c_str()));
+}
+
 void migrationTest() {
     Str dir = folder(exePath()) + L"migration-test-" + std::to_wstring(GetCurrentProcessId());
     assert(CreateDirectoryW(dir.c_str(), nullptr));
@@ -297,7 +357,7 @@ void migrationTest() {
         assert(!upgrade::reopenChecked(source, original.get(), GENERIC_READ | DELETE));
         assert(contents(source) == legacy && DeleteFileW(source.c_str()));
         assert(MoveFileW(target.c_str(), source.c_str()));
-        auto file = upgrade::reopenChecked(source, original.get(), GENERIC_READ | DELETE);
+        auto file = upgrade::reopenChecked(source, original.get(), GENERIC_READ | DELETE, FILE_SHARE_READ);
         assert(file && !MoveFileW(source.c_str(), target.c_str()));
         assert(SettingsMigration::valid(file.get()));
         SettingsMigration migration;
@@ -410,6 +470,76 @@ Devices examples(int state) {
     devices[2].id = L"headset";
     devices[2].type = 8;
     return devices;
+}
+struct DialogEvents {
+    HWND appearance{}, devices{};
+    int changes = 0;
+    static LRESULT CALLBACK observe(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        auto& events = *reinterpret_cast<DialogEvents*>(data);
+        if (msg == WM_SETTINGS_CHANGED) {
+            ++events.changes;
+            HWND other = HWND(wp) == events.appearance ? events.devices : events.appearance;
+            if (other)
+                SendMessageW(other, WM_SYNC_SETTINGS, 0, 0);
+        } else if (msg == WM_DIALOG_CLOSED) {
+            assert(HWND(wp) == events.appearance || HWND(wp) == events.devices);
+            (HWND(wp) == events.appearance ? events.appearance : events.devices) = nullptr;
+        }
+        return DefSubclassProc(w, msg, wp, lp);
+    }
+};
+void modelessTest() {
+    Settings s;
+    DialogEvents events;
+    Window owner(CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance(), nullptr));
+    assert(owner && SetWindowSubclass(owner.get(), DialogEvents::observe, 1, DWORD_PTR(&events)));
+    HWND a = events.appearance = openAppearanceDialog(owner.get(), s);
+    HWND d = events.devices = openDeviceManagerDialog(owner.get(), s, examples(0));
+    for (HWND w : {a, d}) {
+        assert(w && IsWindowVisible(w) && IsWindowEnabled(w) && !GetWindow(w, GW_OWNER));
+        assert(!(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW));
+        assert(HICON(SendMessageW(w, WM_GETICON, ICON_BIG, 0)) == appIcon());
+        UpdateWindow(w);
+    }
+    assert(IsWindowEnabled(owner.get()));
+    SetDlgItemTextW(d, IDC_ALIAS, L"Draft");
+    SendDlgItemMessageW(d, IDC_DEV_SKIN, CB_SETCURSEL, 1, 0);
+    SendMessageW(d, WM_COMMAND, MAKEWPARAM(IDC_DEV_SKIN, CBN_SELCHANGE), 0);
+    SendDlgItemMessageW(d, IDC_DEV_BAR, BM_CLICK, 0, 0);
+    s.skin = Skin::DigitsOnly;
+    s.BarHiddenDeviceIds.insert(L"keyboard");
+    SendMessageW(a, WM_SYNC_SETTINGS, 0, 0);
+    assert(SendDlgItemMessageW(a, IDC_SKIN, CB_GETCURSEL, 0, 0) == int(s.skin));
+    HWND preview = GetDlgItem(d, IDC_DEV_PREVIEW);
+    ValidateRect(preview, nullptr);
+    SendDlgItemMessageW(a, IDC_BOLD, BM_CLICK, 0, 0);
+    assert(!s.FontBold && events.changes == 1 && GetUpdateRect(preview, nullptr, FALSE));
+    assert(s.DeviceAliases.empty() && s.DeviceStyles.empty());
+    ShowWindow(a, SW_MINIMIZE);
+    assert(openAppearanceDialog(owner.get(), s, a) == a && !IsIconic(a));
+    assert(openDeviceManagerDialog(owner.get(), s, examples(1), d) == d);
+    wchar_t alias[32]{};
+    GetDlgItemTextW(d, IDC_ALIAS, alias, 32);
+    assert(View(alias) == L"Draft" && IsDlgButtonChecked(d, IDC_DEV_BAR) == BST_UNCHECKED);
+    SendMessageW(d, WM_COMMAND, IDOK, 0);
+    assert(!events.devices && !IsWindow(d) && events.changes == 2 && !s.FontBold);
+    assert(s.DeviceAliases.at(L"mouse") == L"Draft" && s.DeviceStyles.at(L"mouse").skin == Skin::Ring);
+    assert(s.BarHiddenDeviceIds.contains(L"mouse") && s.BarHiddenDeviceIds.contains(L"keyboard"));
+    d = events.devices = openDeviceManagerDialog(owner.get(), s, {});
+    assert(openDeviceManagerDialog(owner.get(), s, examples(0), d) == d);
+    SetDlgItemTextW(d, IDC_ALIAS, L"Discard");
+    MSG escape{GetDlgItem(d, IDC_ALIAS), WM_KEYDOWN, VK_ESCAPE};
+    assert(IsDialogMessageW(d, &escape));
+    assert(!events.devices && !IsWindow(d) && s.DeviceAliases.at(L"mouse") == L"Draft");
+    SendMessageW(a, WM_CLOSE, 0, 0);
+    assert(!events.appearance && !IsWindow(a));
+    assert(RemoveWindowSubclass(owner.get(), DialogEvents::observe, 1));
+    owner = {};
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
 }
 std::array<DWORD, 24 * 24> iconPixels(const Device& d, const Settings& s) {
     auto icon = renderIcon(d, 24, s);
@@ -530,6 +660,37 @@ void renderTest() {
     assert(gdi == GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) &&
            user == GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS));
 }
+void uiTests() {
+    // Exclude out-of-process input services and their lazily loaded UI from resource counts.
+    ImmDisableIME(GetCurrentThreadId());
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    assert(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_WIN95_CLASSES};
+    assert(InitCommonControlsEx(&controls));
+    hoverTest();
+    updaterTest();
+    modelessTest();
+    DWORD handles = 0, after = 0;
+    auto gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    auto user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles));
+    for (int i = 0; i < 10; ++i) {
+        hoverTest();
+        modelessTest();
+        updaterTest();
+    }
+    assert(GetProcessHandleCount(GetCurrentProcess(), &after));
+    std::cout << "Handles " << handles << " -> " << after
+              << ", GDI " << gdi << " -> " << GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS)
+              << ", USER " << user << " -> " << GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) << std::endl;
+    assert(after == handles);
+    assert(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == gdi);
+    assert(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) == user);
+    layoutTest();
+    renderTest();
+    Gdiplus::GdiplusShutdown(token);
+}
 int main() {
     settingsTest();
     barHiddenIdsTest();
@@ -538,27 +699,23 @@ int main() {
     migrationTest();
     protocolTest();
     transferTest();
+    deletePinnedTest();
+    DWORD before{}, after{};
+    assert(GetProcessHandleCount(GetCurrentProcess(), &before));
+    deletePinnedTest();
+    assert(GetProcessHandleCount(GetCurrentProcess(), &after));
+    std::cout << "Cleanup handles " << before << " -> " << after << std::endl;
+    assert(before == after);
     cycleTest();
-    Gdiplus::GdiplusStartupInput input;
-    ULONG_PTR token = 0;
-    assert(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_WIN95_CLASSES};
-    assert(InitCommonControlsEx(&controls));
-    hoverTest();
-    updaterTest();
-    DWORD handles = 0, after = 0;
-    auto gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-    auto user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
-    assert(GetProcessHandleCount(GetCurrentProcess(), &handles));
-    for (int i = 0; i < 10; ++i) {
-        hoverTest();
-        updaterTest();
-    }
-    assert(GetProcessHandleCount(GetCurrentProcess(), &after) && after == handles);
-    assert(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == gdi);
-    assert(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) == user);
-    layoutTest();
-    renderTest();
-    Gdiplus::GdiplusShutdown(token);
-    std::cout << "Passed settings, JSON, migration, HID++, notification, updater, hover, handle and GDI resource checks.\n";
+    // Keep real modeless windows and foreground changes off the user's desktop.
+    auto name = L"LogiBatteryTray-test-" + std::to_wstring(GetCurrentProcessId());
+    Owner<HDESK, CloseDesktop> desktop(CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr));
+    assert(desktop);
+    std::jthread uiThread([&] {
+        assert(SetThreadDesktop(desktop.get()));
+        uiTests();
+    });
+    uiThread.join();
+    std::cout << "Passed settings, JSON, migration, cleanup, HID++, notification, updater, hover, "
+                 "modeless and resource checks.\n";
 }

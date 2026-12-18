@@ -1,8 +1,14 @@
 #include "device_manager_dialog.h"
 #include "color_picker.h"
+#include "taskbar_bar.h"
 namespace {
 struct Manager {
+    HWND notifyOwner;
+    Settings& s;
     Settings copy;
+    std::set<Str, LessId> editedBars;
+    Manager(HWND owner, Settings& settings, Devices list)
+        : notifyOwner(owner), s(settings), copy(settings), devices(std::move(list)) {}
     Devices devices;
     int selected = -1;
     Str normalColor;
@@ -95,12 +101,55 @@ struct Manager {
         normalColor = style.normalColorHex;
         refreshColor(w);
     }
+    void populate(HWND w, const Str& previous) {
+        selected = -1;
+        int index = 0;
+        SendDlgItemMessageW(w, IDC_LIST, LB_RESETCONTENT, 0, 0);
+        for (const auto& d : devices) {
+            Str label = d.name + L"  ·  PID " + hex(d.pid, 4) + L" / " + hex(d.slot) +
+                        (d.online ? L"" : L"  (离线)");
+            auto row = SendDlgItemMessageW(w, IDC_LIST, LB_ADDSTRING, 0, LPARAM(label.c_str()));
+            if (d.id == previous)
+                index = int(row);
+        }
+        for (int id : {IDC_LIST, IDC_ALIAS, IDC_HIDE, IDC_DEV_BAR, IDC_DEV_SKIN, IDC_DEV_ICON, IDC_DEV_NUM,
+                       IDC_DEV_COLOR, IDC_DEV_COLOR_RESET})
+            EnableWindow(GetDlgItem(w, id), !devices.empty());
+        if (devices.empty()) {
+            SendDlgItemMessageW(w, IDC_LIST, LB_ADDSTRING, 0,
+                                LPARAM(L"尚未发现设备，请唤醒设备后重新扫描。"));
+            SetDlgItemTextW(w, IDC_ALIAS, L"");
+        } else {
+            SendDlgItemMessageW(w, IDC_LIST, LB_SETCURSEL, index, 0);
+            select(w);
+        }
+        measure(w);
+    }
+    void sync(HWND w) {
+        if (s.IconTheme != copy.IconTheme)
+            view.syncBackdrop(s);
+        Settings updated = s;
+        updated.DeviceAliases = std::move(copy.DeviceAliases);
+        updated.HiddenDeviceIds = std::move(copy.HiddenDeviceIds);
+        updated.DeviceStyles = std::move(copy.DeviceStyles);
+        // The tray menu can change bar visibility while this draft is open.
+        for (const auto& id : editedBars) {
+            if (copy.BarHiddenDeviceIds.contains(id))
+                updated.BarHiddenDeviceIds.insert(id);
+            else
+                updated.BarHiddenDeviceIds.erase(id);
+        }
+        copy = std::move(updated);
+        if (selected >= 0)
+            CheckDlgButton(w, IDC_DEV_BAR, copy.BarHiddenDeviceIds.contains(devices[selected].id)
+                                               ? BST_UNCHECKED : BST_CHECKED);
+        view.refreshPreview(IDC_DEV_PREVIEW);
+        view.invalidate(IDC_DEV_COLOR);
+    }
 };
 INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    auto m = reinterpret_cast<Manager*>(GetWindowLongPtrW(w, DWLP_USER));
+    auto m = ui::dialogState<Manager>(w, msg, lp);
     if (msg == WM_INITDIALOG) {
-        m = reinterpret_cast<Manager*>(lp);
-        SetWindowLongPtrW(w, DWLP_USER, lp);
         m->view.init(w, m->copy);
         SendDlgItemMessageW(w, IDC_ALIAS, EM_SETLIMITTEXT, 100, 0);
         SendDlgItemMessageW(w, IDC_DEV_SKIN, CB_ADDSTRING, 0, LPARAM(L"跟随全局"));
@@ -110,26 +159,19 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             SendDlgItemMessageW(w, IDC_DEV_ICON, CB_ADDSTRING, 0, LPARAM(name));
         for (auto name : {L"跟随全局", L"显示数字", L"仅显示图标"})
             SendDlgItemMessageW(w, IDC_DEV_NUM, CB_ADDSTRING, 0, LPARAM(name));
-        for (auto& d : m->devices) {
-            Str label = d.name + L"  ·  PID " + hex(d.pid, 4) + L" / " + hex(d.slot) +
-                        (d.online ? L"" : L"  (离线)");
-            SendDlgItemMessageW(w, IDC_LIST, LB_ADDSTRING, 0, LPARAM(label.c_str()));
-        }
-        if (m->devices.empty()) {
-            SendDlgItemMessageW(w, IDC_LIST, LB_ADDSTRING, 0,
-                                LPARAM(L"尚未发现设备，请唤醒设备后重新扫描。"));
-            for (int id : {IDC_LIST, IDC_ALIAS, IDC_HIDE, IDC_DEV_BAR, IDC_DEV_SKIN, IDC_DEV_ICON, IDC_DEV_NUM,
-                           IDC_DEV_COLOR, IDC_DEV_COLOR_RESET})
-                EnableWindow(GetDlgItem(w, id), FALSE);
-        } else {
-            SendDlgItemMessageW(w, IDC_LIST, LB_SETCURSEL, 0, 0);
-            m->select(w);
-        }
-        m->measure(w);
+        m->populate(w, {});
         return TRUE;
     }
     if (!m)
         return FALSE;
+    if (msg == WM_CLOSE) {
+        DestroyWindow(w);
+        return TRUE;
+    }
+    if (msg == WM_SYNC_SETTINGS) {
+        m->sync(w);
+        return TRUE;
+    }
     if (msg == WM_APP)
         m->measure(w);
     if (msg == WM_DRAWITEM) {
@@ -145,9 +187,15 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_COMMAND) {
         int id = LOWORD(wp), code = HIWORD(wp);
         if (id == IDOK || id == IDCANCEL) {
-            if (id == IDOK)
+            if (id == IDOK) {
                 m->store(w);
-            EndDialog(w, id);
+                m->s.DeviceAliases = std::move(m->copy.DeviceAliases);
+                m->s.HiddenDeviceIds = std::move(m->copy.HiddenDeviceIds);
+                m->s.BarHiddenDeviceIds = std::move(m->copy.BarHiddenDeviceIds);
+                m->s.DeviceStyles = std::move(m->copy.DeviceStyles);
+                SendMessageW(m->notifyOwner, WM_SETTINGS_CHANGED, WPARAM(w), 0);
+            }
+            DestroyWindow(w);
         } else if (ui::isBackdrop(id) && code == BN_CLICKED) {
             m->view.backdrop = id;
             m->view.refreshPreview(IDC_DEV_PREVIEW);
@@ -156,7 +204,10 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             m->select(w);
         else if (id == IDC_HIDE && code == BN_CLICKED)
             m->updateBarEnabled(w);
-        else if ((code == CBN_SELCHANGE && (id == IDC_DEV_SKIN || id == IDC_DEV_ICON || id == IDC_DEV_NUM)) ||
+        else if (id == IDC_DEV_BAR && code == BN_CLICKED && m->selected >= 0) {
+            m->editedBars.insert(m->devices[m->selected].id);
+            m->store(w);
+        } else if ((code == CBN_SELCHANGE && (id == IDC_DEV_SKIN || id == IDC_DEV_ICON || id == IDC_DEV_NUM)) ||
                  (code == BN_CLICKED && (id == IDC_DEV_COLOR || id == IDC_DEV_COLOR_RESET))) {
             if (id == IDC_DEV_COLOR && !chooseColor(w, m->normalColor, m->swatch(), m->custom))
                 return TRUE;
@@ -171,13 +222,13 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return m->view.message(msg, wp, lp);
 }
 } // namespace
-bool deviceManagerDialog(HWND owner, Settings& s, Devices devices) {
-    Manager m{s, std::move(devices)};
-    if (DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_DEVICES), owner, proc, LPARAM(&m)) != IDOK)
-        return false;
-    s.DeviceAliases = std::move(m.copy.DeviceAliases);
-    s.HiddenDeviceIds = std::move(m.copy.HiddenDeviceIds);
-    s.BarHiddenDeviceIds = std::move(m.copy.BarHiddenDeviceIds);
-    s.DeviceStyles = std::move(m.copy.DeviceStyles);
-    return true;
+HWND openDeviceManagerDialog(HWND owner, Settings& s, Devices devices, HWND existing) {
+    if (IsWindow(existing)) {
+        auto m = reinterpret_cast<Manager*>(GetWindowLongPtrW(existing, DWLP_USER));
+        m->store(existing);
+        Str previous = m->selected < 0 ? Str{} : m->devices[m->selected].id;
+        m->devices = std::move(devices);
+        m->populate(existing, previous);
+    }
+    return ui::openDialog<Manager>(existing, IDD_DEVICES, proc, owner, s, std::move(devices));
 }

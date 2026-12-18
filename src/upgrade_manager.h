@@ -3,7 +3,7 @@
 namespace upgrade {
 bool older(const Str& path);
 Str image(HANDLE process);
-inline Handle openFile(const Str& path, DWORD access, DWORD share = FILE_SHARE_READ) {
+inline Handle openFile(const Str& path, DWORD access, DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE) {
     Handle file(CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     BY_HANDLE_FILE_INFORMATION info{};
@@ -13,17 +13,11 @@ inline Handle openFile(const Str& path, DWORD access, DWORD share = FILE_SHARE_R
         return {};
     return file;
 }
-inline Handle reopenChecked(const Str& path, HANDLE original, DWORD access) {
-    Handle file = openFile(path, access);
-    FILE_ID_INFO before{}, after{};
-    if (!file || !original ||
-        !GetFileInformationByHandleEx(original, FileIdInfo, &before, sizeof before) ||
-        !GetFileInformationByHandleEx(file.get(), FileIdInfo, &after, sizeof after) ||
-        before.VolumeSerialNumber != after.VolumeSerialNumber ||
-        memcmp(&before.FileId, &after.FileId, sizeof before.FileId))
-        return {};
-    return file;
-}
+Handle reopenChecked(const Str& path, HANDLE original, DWORD access,
+                     DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE);
+bool deletePinned(const Str& path, Handle& pinnedHandle, int attempts, DWORD delayMs);
+void deferDelete(Str path, Handle pin);
+void stopCleanup();
 } // namespace upgrade
 class SingleInstance {
     Handle mutex;
@@ -32,6 +26,7 @@ class SingleInstance {
   public:
     bool acquire();
     ~SingleInstance() {
+        upgrade::stopCleanup();
         if (owned)
             ReleaseMutex(mutex.get());
     }

@@ -1,4 +1,4 @@
 #pragma once
 #include "settings.h"
 #include "hidpp_client.h"
-bool deviceManagerDialog(HWND owner, Settings& s, Devices devices);
+HWND openDeviceManagerDialog(HWND owner, Settings& s, Devices devices, HWND existing = nullptr);

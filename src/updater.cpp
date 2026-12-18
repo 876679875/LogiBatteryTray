@@ -196,7 +196,7 @@ struct GitHubSession {
     Internet session, connection;
     GitHubSession() {
         auto open = [](DWORD proxy) {
-            return Internet(WinHttpOpen(L"LogiBatteryTray/2.2", proxy, WINHTTP_NO_PROXY_NAME,
+            return Internet(WinHttpOpen(L"LogiBatteryTray/2.3", proxy, WINHTTP_NO_PROXY_NAME,
                                         WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
         };
         session = open(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
@@ -316,7 +316,7 @@ struct PartialFile {
         if (!identity)
             return {};
         writer = {};
-        return upgrade::reopenChecked(path, identity.get(), GENERIC_READ);
+        return upgrade::reopenChecked(path, identity.get(), GENERIC_READ, FILE_SHARE_READ);
     }
 };
 
@@ -368,7 +368,7 @@ DownloadResult downloadUpdate(const UpdateRelease& rel, HANDLE cancelEvent) {
         !MoveFileExW(part.path.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
         return {{}, L"无法保存更新文件，请检查程序目录权限或文件占用情况。", {}};
     part.identity = {};
-    auto pin = upgrade::reopenChecked(target, movable.get(), GENERIC_READ);
+    auto pin = upgrade::reopenChecked(target, movable.get(), GENERIC_READ, FILE_SHARE_READ);
     if (!pin)
         return {{}, L"更新文件已变化或无法读取，已停止安装。", {}};
     return {target, {}, std::move(pin)};
@@ -403,25 +403,20 @@ void applyPendingUpdate(const Str& oldExePath, DWORD oldPid) {
     }
     if (!autoStart().empty())
         setAutoStart(true);
-    Handle pin;
-    for (int attempt = 0; attempt < 15; ++attempt) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
         if (attempt)
             Sleep(150);
+        auto pin = upgrade::openFile(oldExePath, GENERIC_READ);
         if (!pin) {
-            auto lock = upgrade::openFile(oldExePath, GENERIC_READ);
-            if (!lock) {
-                if (GetLastError() == ERROR_FILE_NOT_FOUND)
-                    return;
-                continue;
-            }
-            if (!upgrade::older(oldExePath))
+            if (GetLastError() == ERROR_FILE_NOT_FOUND)
                 return;
-            pin = Handle(ReOpenFile(lock.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0));
-            if (!pin)
-                continue;
+            continue;
         }
-        auto file = upgrade::reopenChecked(oldExePath, pin.get(), DELETE | FILE_READ_ATTRIBUTES);
-        if (file && deleteByHandle(file.get()))
+        if (!upgrade::older(oldExePath) ||
+            !upgrade::reopenChecked(oldExePath, pin.get(), FILE_READ_ATTRIBUTES))
             return;
+        if (!upgrade::deletePinned(oldExePath, pin, 20 - attempt, 150))
+            upgrade::deferDelete(oldExePath, std::move(pin));
+        return;
     }
 }

@@ -40,13 +40,19 @@
 
 ```powershell
 # 输出本机 HID++ 设备探测与耗时日志（公开分享前请检查设备标识）
-.\build\LogiBatteryTray_v2.2.exe --probe | Out-Host
+.\build\LogiBatteryTray_v2.3.exe --probe | Out-Host
 
 # 导出全套皮肤与状态对比预览图
-Start-Process .\build\LogiBatteryTray_v2.2.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
+Start-Process .\build\LogiBatteryTray_v2.3.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
 ```
 
 ## 更新记录
+
+### v2.3
+
+- 启动时自动关闭并清理经验证的旧版，按需迁移和备份设置。旧程序被占用时在后台静默重试，保留原目录的设置。
+- 外观设置和设备管理可同时打开，支持从任务栏切换。设置窗口打开时仍可使用电量条菜单，预览同步更新。
+- 手动检查更新的结果和警告会置前显示，可从任务栏找回。
 
 ### v2.2
 - 修复全屏应用（PPT、视频、游戏等）中按 `Win` 键呼出任务栏和开始菜单时，电量横条未显示或被任务栏遮挡的问题，兼容 Windows 11 24H2 的 `ShellHost`、Start11 等第三方开始菜单及多屏场景。

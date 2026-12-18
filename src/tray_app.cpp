@@ -2,6 +2,7 @@
 #include "updater.h"
 #include "taskbar_bar.h"
 #include "appearance_dialog.h"
+#include "dialog_ui.h"
 #include "device_manager_dialog.h"
 #include <dbt.h>
 namespace {
@@ -159,7 +160,7 @@ struct UpdateJob {
     DownloadResult download;
 };
 class Controller {
-    HWND w;
+    HWND w, appearanceWnd{}, deviceWnd{};
     Settings s = Settings::load();
     TaskbarBar bar;
     std::unique_ptr<HidClient> client;
@@ -172,7 +173,7 @@ class Controller {
     std::unique_ptr<TrayIcon> temporary;
     LowAlerts alerts;
     bool busy = false, queued = false, queuedFull = false, queuedRetry = false, pendingFull = false,
-         wasIdle = false, modal = false, saveError = false;
+         wasIdle = false, menuBusy = false, promptOpen = false, saveError = false;
     ULONGLONG nextProbe = 0;
     DWORD backoff = 5000;
     UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -288,13 +289,20 @@ class Controller {
             KillTimer(w, PeriodicUpdate);
         }
     }
+    void showWarning(const Str& text) {
+        bool nested = std::exchange(promptOpen, true);
+        warn(text);
+        promptOpen = nested;
+        if (!nested)
+            finishUpdate();
+    }
     void beginUpdate(UpdateAction action) {
         if (updateJob || (action == UpdateAction::Download && !availableUpdate))
             return;
         auto job = std::make_shared<UpdateJob>(action);
         if (!job->cancel) {
             if (action != UpdateAction::Automatic)
-                warn(L"无法启动更新任务。");
+                showWarning(L"无法启动更新任务。");
             return;
         }
         updateJob = job;
@@ -310,45 +318,45 @@ class Controller {
         });
     }
     void finishUpdate() {
-        // DialogBox and TrackPopupMenu also pump messages. Defer prompts and
-        // process handoff until their nested loops have returned.
-        if (modal || !updateJob || !updateJob->finished)
+        // Menus and message boxes pump messages in a nested loop.
+        if (menuBusy || promptOpen || !updateJob || !updateJob->finished)
             return;
         auto job = std::move(updateJob);
-        modal = true;
         if (job->action == UpdateAction::Download) {
             auto& result = job->download;
             if (!result.error.empty())
-                warn(result.error);
+                showWarning(result.error);
             else if (launchUpdateAndExit(result.path))
                 PostQuitMessage(0);
             else
-                warn(L"无法启动新版本，请检查文件权限。");
+                showWarning(L"无法启动新版本，请检查文件权限。");
         } else {
             auto& result = job->check;
             if (result.status != UpdateCheckResult::Error)
                 availableUpdate = std::move(result.release);
             if (job->action == UpdateAction::Manual) {
-                constexpr auto title = L"检查更新";
+                constexpr auto title = L"LogiBatteryTray v2.3 · 检查更新";
+                constexpr UINT flags = MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST;
+                promptOpen = true;
                 if (result.status == UpdateCheckResult::Error)
-                    warn(result.error);
+                    showWarning(result.error);
                 else if (!availableUpdate)
-                    MessageBoxW(w, L"当前已是最新版本 (v2.2)。", title, MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(nullptr, L"当前已是最新版本 (v2.3)。", title, MB_OK | flags);
                 else {
                     Str prompt = L"发现新版本 " + availableUpdate->tag;
                     if (!availableUpdate->notes.empty())
                         prompt += L"\n\n" + availableUpdate->notes.substr(0, 400);
                     prompt += L"\n\n是否立即下载并安装？";
-                    if (MessageBoxW(w, prompt.c_str(), title, MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                    if (MessageBoxW(nullptr, prompt.c_str(), title, MB_YESNO | flags) == IDYES)
                         beginUpdate(UpdateAction::Download);
                 }
+                promptOpen = false;
             } else if (s.AutoCheckUpdates && result.status == UpdateCheckResult::Available &&
                        !notifiedTags.contains(availableUpdate->tag) &&
                        balloon(L"发现新版本 " + availableUpdate->tag,
                                L"点击任务栏电量条菜单即可自动下载并更新。"))
                 notifiedTags.insert(availableUpdate->tag);
         }
-        modal = false;
     }
     void paint() {
         auto v = visible();
@@ -379,17 +387,19 @@ class Controller {
         }
         notify();
     }
-    void changed() {
+    void changed(HWND sender = nullptr) {
+        for (HWND dialog : {appearanceWnd, deviceWnd})
+            if (dialog && dialog != sender)
+                SendMessageW(dialog, WM_SYNC_SETTINGS, 0, 0);
         if (!s.save() && !saveError) {
             saveError = true;
-            warn(L"无法保存设置，请检查程序目录和本地应用数据目录的写入权限。");
+            showWarning(L"无法保存设置，请检查程序目录和本地应用数据目录的写入权限。");
         }
         paint();
     }
     void popup(POINT point) {
-        if (modal)
+        if (menuBusy || promptOpen)
             return;
-        modal = true;
         Menu menu(CreatePopupMenu());
         auto root = menu.get();
         if (updateJob && updateJob->action == UpdateAction::Download) {
@@ -436,9 +446,11 @@ class Controller {
         add(root, updateJob ? 0u : CheckUpdates, L"检查更新...");
         add(root, AutoUpdates, L"自动检查更新（每 6 小时）", s.AutoCheckUpdates);
         separator(root);
-        add(root, 0, L"LogiBatteryTray v2.2");
+        add(root, 0, L"LogiBatteryTray v2.3");
         add(root, Quit, L"退出");
+        menuBusy = true;
         UINT id = track(w, root, point);
+        menuBusy = false;
         bool save = true;
         switch (id) {
         case 0:
@@ -450,11 +462,12 @@ class Controller {
             save = false;
             break;
         case Appearance:
-            appearanceDialog(w, s);
+            appearanceWnd = openAppearanceDialog(w, s, appearanceWnd);
             save = false;
             break;
         case Manage:
-            save = deviceManagerDialog(w, s, devices);
+            deviceWnd = openDeviceManagerDialog(w, s, devices, deviceWnd);
+            save = false;
             break;
         case Bar:
             s.ShowTaskbarBar = !s.ShowTaskbarBar;
@@ -479,7 +492,7 @@ class Controller {
             break;
         case Startup:
             if (!setAutoStart(autoStart().empty()))
-                warn(L"无法修改开机自动启动项。");
+                showWarning(L"无法修改开机自动启动项。");
             save = false;
             break;
         case CheckUpdates:
@@ -510,13 +523,10 @@ class Controller {
         }
         if (save)
             changed();
-        modal = false;
         if (id != Quit) {
             bar.afterMenu();
             finishUpdate();
         }
-        if (id == Appearance || id == Manage)
-            SetTimer(w, ReleaseColdPages, 1500, nullptr);
     }
     void timer(UINT_PTR id) {
         if (id >= Wake && id <= StartupUpdate)
@@ -524,7 +534,7 @@ class Controller {
         switch (id) {
         case StartupUpdate:
         case PeriodicUpdate:
-            if (s.AutoCheckUpdates && !modal)
+            if (s.AutoCheckUpdates && !menuBusy && !promptOpen)
                 beginUpdate(UpdateAction::Automatic);
             else if (s.AutoCheckUpdates && !updateJob)
                 SetTimer(w, StartupUpdate, 30000, nullptr);
@@ -547,7 +557,7 @@ class Controller {
             break;
         case ReleaseColdPages:
             // Once after initialization or closing settings, let the OS reclaim cold setup and font pages.
-            if (!modal && !busy)
+            if (!menuBusy && !promptOpen && !appearanceWnd && !deviceWnd && !busy)
                 SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
             break;
         case Activity: {
@@ -594,6 +604,16 @@ class Controller {
         else
             drain.detach();
     }
+    bool dialogMessage(MSG& msg) const {
+        return (appearanceWnd && IsDialogMessageW(appearanceWnd, &msg)) ||
+               (deviceWnd && IsDialogMessageW(deviceWnd, &msg));
+    }
+    void closeDialogs() {
+        if (appearanceWnd)
+            DestroyWindow(appearanceWnd);
+        if (deviceWnd)
+            DestroyWindow(deviceWnd);
+    }
     void start() {
         scheduleUpdates();
         SetTimer(w, Poll, s.PollIntervalSeconds * 1000, nullptr);
@@ -620,8 +640,15 @@ class Controller {
         case WM_BAR_MENU:
             popup({LONG(wp), LONG(lp)});
             return 0;
+        case WM_DIALOG_CLOSED:
+            if (HWND(wp) == appearanceWnd)
+                appearanceWnd = nullptr;
+            if (HWND(wp) == deviceWnd)
+                deviceWnd = nullptr;
+            SetTimer(w, ReleaseColdPages, 1500, nullptr);
+            return 0;
         case WM_SETTINGS_CHANGED:
-            changed();
+            changed(HWND(wp));
             return 0;
         case notifyMsg:
             if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == NIN_SELECT || lp == NIN_KEYSELECT) {
@@ -664,8 +691,7 @@ class Controller {
             paint();
             return 0;
         case WM_CLOSE:
-            if (!modal)
-                PostQuitMessage(0);
+            PostQuitMessage(0);
             return 0;
         }
         return DefWindowProcW(w, msg, wp, lp);
@@ -692,9 +718,12 @@ int runTray() {
     app.start();
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (app.dialogMessage(msg))
+            continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    app.closeDialogs();
     SetWindowLongPtrW(window.get(), GWLP_USERDATA, 0);
     return int(msg.wParam);
 }

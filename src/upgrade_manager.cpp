@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "updater.h"
 #include <tlhelp32.h>
+#include <condition_variable>
 namespace {
 bool equal(const Str& a, const Str& b) {
     return !_wcsicmp(a.c_str(), b.c_str());
@@ -22,6 +23,118 @@ bool existsOrUnknown(const Str& p) {
 }
 } // namespace
 namespace upgrade {
+Handle reopenChecked(const Str& path, HANDLE original, DWORD access, DWORD share) {
+    auto file = openFile(path, access, share);
+    if (!file || !original)
+        return {};
+    FILE_ID_INFO before{}, after{};
+    if (GetFileInformationByHandleEx(original, FileIdInfo, &before, sizeof before) &&
+        GetFileInformationByHandleEx(file.get(), FileIdInfo, &after, sizeof after)) {
+        if (before.VolumeSerialNumber != after.VolumeSerialNumber ||
+            memcmp(&before.FileId, &after.FileId, sizeof before.FileId))
+            return {};
+    } else {
+        DWORD error = GetLastError();
+        if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED)
+            return {};
+        BY_HANDLE_FILE_INFORMATION a{}, b{};
+        if (!GetFileInformationByHandle(original, &a) || !GetFileInformationByHandle(file.get(), &b) ||
+            a.dwVolumeSerialNumber != b.dwVolumeSerialNumber || a.nFileIndexHigh != b.nFileIndexHigh ||
+            a.nFileIndexLow != b.nFileIndexLow)
+            return {};
+    }
+    return file;
+}
+
+bool deletePinned(const Str& path, Handle& pinnedHandle, int attempts, DWORD delayMs) {
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    for (int i = 0; pinnedHandle && i < attempts; ++i) {
+        if (i)
+            Sleep(delayMs);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(pinnedHandle.get(), &info) || info.nNumberOfLinks != 1 ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+            existsOrUnknown(folder(path) + L"LogiBatteryTray.dll"))
+            return false;
+        Handle del(ReOpenFile(pinnedHandle.get(), DELETE, share, 0));
+        if (!del)
+            del = reopenChecked(path, pinnedHandle.get(), DELETE | FILE_READ_ATTRIBUTES);
+        if (!del)
+            continue;
+        if (!deleteByHandle(del.get())) {
+            if (!(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY))
+                continue;
+            // The read pin has no write access. Change attributes on the same file object.
+            Handle attr(ReOpenFile(pinnedHandle.get(), FILE_WRITE_ATTRIBUTES, share, 0));
+            if (!attr)
+                attr = reopenChecked(path, pinnedHandle.get(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES);
+            FILE_BASIC_INFO basic{};
+            basic.FileAttributes = info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+            if (!basic.FileAttributes)
+                basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            if (!attr || !SetFileInformationByHandle(attr.get(), FileBasicInfo, &basic, sizeof basic))
+                continue;
+            if (!deleteByHandle(del.get())) {
+                basic.FileAttributes = info.dwFileAttributes;
+                SetFileInformationByHandle(attr.get(), FileBasicInfo, &basic, sizeof basic);
+                continue;
+            }
+        }
+        del = {};
+        pinnedHandle = {};
+        return true;
+    }
+    return false;
+}
+
+namespace {
+struct Cleanup {
+    using Clock = std::chrono::steady_clock;
+    struct Item {
+        Str path;
+        Handle pin;
+        Clock::time_point deadline;
+    };
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::vector<Item> items;
+    std::jthread worker;
+
+    bool contains(const Str& path) {
+        std::lock_guard lock(mutex);
+        return std::any_of(items.begin(), items.end(), [&](const Item& item) {
+            return equal(item.path, path) && reopenChecked(path, item.pin.get(), FILE_READ_ATTRIBUTES);
+        });
+    }
+    void run(std::stop_token stop) {
+        std::unique_lock lock(mutex);
+        while (wake.wait(lock, stop, [&] { return !items.empty(); })) {
+            wake.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+            if (stop.stop_requested())
+                break;
+            std::erase_if(items, [](Item& item) {
+                return Clock::now() >= item.deadline || deletePinned(item.path, item.pin, 1, 0);
+            });
+        }
+    }
+};
+Cleanup cleanup;
+} // namespace
+
+void deferDelete(Str path, Handle pin) {
+    std::lock_guard lock(cleanup.mutex);
+    if (!cleanup.worker.joinable())
+        cleanup.worker = std::jthread([](std::stop_token stop) { cleanup.run(stop); });
+    cleanup.items.push_back({std::move(path), std::move(pin), Cleanup::Clock::now() + std::chrono::seconds(30)});
+    cleanup.wake.notify_one();
+}
+
+// Startup and shutdown are serialized on the main thread. Stop before releasing the instance mutex.
+void stopCleanup() {
+    cleanup.worker = {};
+    cleanup.items.clear();
+}
+
 bool older(const Str& path) {
     auto dir = folder(path);
     auto attrs = GetFileAttributesW(path.c_str());
@@ -59,11 +172,11 @@ std::vector<Legacy> discover(const Str& run) {
             return equal(path, x.path) && reopenChecked(path, x.file.get(), FILE_READ_ATTRIBUTES);
         });
         if (it == found.end()) {
-            // Pin the path during version checks, then retain a read handle denying writes.
+            // Check that the version lookup still refers to our write-excluding pin.
             auto lock = openFile(path, GENERIC_READ);
             if (!lock || !older(path))
                 return;
-            Handle file(ReOpenFile(lock.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0));
+            auto file = reopenChecked(path, lock.get(), GENERIC_READ);
             if (!file)
                 return;
             found.push_back({path, std::move(file), {}});
@@ -176,21 +289,13 @@ bool removeLegacy(Legacy& old) {
         warn(L"旧版目录包含额外程序组件，无法安全删除，已保留：\n" + old.path);
         return false;
     }
-    bool deleted = false;
-    for (int attempt = 0; attempt < 10; attempt++) {
-        auto file = reopenChecked(old.path, old.file.get(), DELETE | FILE_READ_ATTRIBUTES);
-        if (file && deleteByHandle(file.get())) {
-            deleted = true;
-            break;
-        }
-        Sleep(100);
-    }
-    if (!deleted) {
-        warn(L"旧版文件正被系统占用或已变化，无法自动删除，已保留：\n" + old.path);
+    // An online update can already have queued this same executable before discovery.
+    if (upgrade::cleanup.contains(old.path))
         return false;
-    }
-    old.file = {};
-    return true;
+    if (upgrade::deletePinned(old.path, old.file, 20, 150))
+        return true;
+    upgrade::deferDelete(old.path, std::move(old.file));
+    return false;
 }
 } // namespace
 bool SingleInstance::acquire() {
@@ -214,9 +319,7 @@ bool SingleInstance::acquire() {
         return owned;
     }
     Str target = folder(exePath()) + L"settings.json", source;
-    Str message = L"检测到以下旧版 LogiBatteryTray：\n";
     for (auto& v : old) {
-        message += L"\n" + v.path;
         Str path = folder(v.path) + L"settings.json";
         if (source.empty() && !exists(target) && exists(path) && !equal(path, target))
             source = path;
@@ -229,15 +332,7 @@ bool SingleInstance::acquire() {
             warn(L"无法安全读取旧设置：\n" + source);
             return false;
         }
-        message += L"\n\n将验证并迁移设置：" + source + L"\n备份：" + target + L".bak";
     }
-    message += L"\n\n是：关闭旧版、迁移设置，删除列出的旧程序和已迁移的旧设置。\n否：关闭旧版并迁移设置，保"
-               L"留所有旧文件。\n取消：不更改旧版。";
-    message += owned && !running ? L"继续启动 v2.2。" : L"退出本次启动。";
-    int choice = MessageBoxW(nullptr, message.c_str(), L"升级到 LogiBatteryTray v2.2",
-                             MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
-    if (choice != IDYES && choice != IDNO)
-        return owned && !running;
     for (auto& v : old)
         if (!stop(v)) {
             warn(L"无法安全关闭旧版，请手动退出：\n" + v.path);
@@ -245,28 +340,26 @@ bool SingleInstance::acquire() {
         }
     if (!owned && !take(3000))
         return false;
-    bool clean = choice == IDYES;
     // Also check configurations that stay in place or appeared during shutdown.
-    if (clean)
-        for (auto& v : old) {
-            Str path = folder(v.path) + L"settings.json";
-            if (equal(path, source) || !existsOrUnknown(path))
-                continue;
-            if (!equal(path, target) && !existsOrUnknown(target)) {
-                // Legacy process created a new settings.json during shutdown that wasn't planned for migration
-                warn(L"旧版退出时生成了新的配置文件，为防止丢失已保留旧文件：\n" + path);
-                return false;
-            }
-            auto file = openFile(path, GENERIC_READ);
-            if (!file || !SettingsMigration::valid(file.get())) {
-                warn(L"无法验证旧设置，已保留旧文件：\n" + path);
-                return false;
-            }
+    for (auto& v : old) {
+        Str path = folder(v.path) + L"settings.json";
+        if (equal(path, source) || !existsOrUnknown(path))
+            continue;
+        if (!equal(path, target) && !existsOrUnknown(target)) {
+            // Legacy process created a new settings.json during shutdown that wasn't planned for migration
+            warn(L"旧版退出时生成了新的配置文件，为防止丢失已保留旧文件：\n" + path);
+            return false;
         }
+        auto file = openFile(path, GENERIC_READ);
+        if (!file || !SettingsMigration::valid(file.get())) {
+            warn(L"无法验证旧设置，已保留旧文件：\n" + path);
+            return false;
+        }
+    }
     Handle settings;
     SettingsMigration migration;
     if (original) {
-        settings = reopenChecked(source, original.get(), GENERIC_READ | (clean ? DELETE : 0));
+        settings = reopenChecked(source, original.get(), GENERIC_READ | DELETE, FILE_SHARE_READ);
         if (!settings || !migration.copy(settings.get(), target)) {
             warn(L"旧设置已变化、格式不兼容或无法复制和备份，已保留旧文件：\n" + source +
                  L"\n目标位置：\n" + target);
@@ -275,20 +368,20 @@ bool SingleInstance::acquire() {
     }
     if (!run.empty() && !setAutoStart(true)) {
         warn(L"无法更新开机自动启动路径，已保留旧文件。");
-        clean = false;
+        return true;
     }
-    if (clean) {
-        bool orphan = true;
-        for (auto& v : old)
-            if (!removeLegacy(v))
-                orphan = false;
-        if (orphan && settings) {
-            WIN32_FIND_DATAW item{};
-            Owner<HANDLE, FindClose> any(
-                FindFirstFileW((folder(source) + L"LogiBatteryTray*.exe").c_str(), &item));
-            if (!any && GetLastError() == ERROR_FILE_NOT_FOUND && !deleteByHandle(settings.get()))
-                warn(L"无法删除旧设置，已保留：\n" + source);
-        }
+    const Str sourceDir = folder(source);
+    bool canRemoveSettings = bool(settings);
+    for (auto& v : old) {
+        if (!removeLegacy(v) && equal(folder(v.path), sourceDir))
+            canRemoveSettings = false;
+    }
+    if (canRemoveSettings) {
+        WIN32_FIND_DATAW item{};
+        Owner<HANDLE, FindClose> any(
+            FindFirstFileW((sourceDir + L"LogiBatteryTray*.exe").c_str(), &item));
+        if (!any && GetLastError() == ERROR_FILE_NOT_FOUND && !deleteByHandle(settings.get()))
+            warn(L"无法删除旧设置，已保留：\n" + source);
     }
     return true;
 }
