@@ -1,0 +1,183 @@
+#include "device_manager_dialog.h"
+#include "color_picker.h"
+namespace {
+struct Manager {
+    Settings copy;
+    Devices devices;
+    int selected = -1;
+    Str normalColor;
+    COLORREF custom[16]{};
+    ui::DialogUi view;
+    COLORREF swatch() const {
+        if (!normalColor.empty())
+            return rgb(normalColor);
+        if (!copy.AutoAdaptNormalColor)
+            return rgb(copy.NormalColorHex);
+        return automaticInk(view.previewLight(copy)).ToCOLORREF();
+    }
+    void refreshColor(HWND w) const {
+        SetDlgItemTextW(w, IDC_DEV_COLOR, normalColor.empty() ? L"跟随全局" : normalColor.c_str());
+        InvalidateRect(GetDlgItem(w, IDC_DEV_COLOR), nullptr, FALSE);
+        EnableWindow(GetDlgItem(w, IDC_DEV_COLOR_RESET), !normalColor.empty());
+    }
+    void measure(HWND w) const {
+        HWND list = GetDlgItem(w, IDC_LIST);
+        MemoryDC dc(CreateCompatibleDC(nullptr));
+        Selection font(dc.get(), HFONT(SendMessageW(list, WM_GETFONT, 0, 0)));
+        LONG width = 0;
+        for (int i = 0, count = int(SendMessageW(list, LB_GETCOUNT, 0, 0)); i < count; ++i) {
+            int n = int(SendMessageW(list, LB_GETTEXTLEN, i, 0));
+            if (n <= 0)
+                continue;
+            Str text(size_t(n) + 1, 0);
+            SendMessageW(list, LB_GETTEXT, i, LPARAM(text.data()));
+            SIZE size{};
+            if (GetTextExtentPoint32W(dc.get(), text.data(), n, &size))
+                width = std::max(width, size.cx);
+        }
+        SendMessageW(list, LB_SETHORIZONTALEXTENT, width + 12, 0);
+    }
+    void store(HWND w) {
+        if (selected < 0)
+            return;
+        const auto& id = devices[selected].id;
+        int length = GetWindowTextLengthW(GetDlgItem(w, IDC_ALIAS));
+        Str text(size_t(length) + 1, 0);
+        text.resize(GetDlgItemTextW(w, IDC_ALIAS, text.data(), length + 1));
+        if (text.find_first_not_of(L" \t") == Str::npos)
+            copy.DeviceAliases.erase(id);
+        else
+            copy.DeviceAliases[id] = text;
+        if (IsDlgButtonChecked(w, IDC_HIDE) == BST_CHECKED)
+            copy.HiddenDeviceIds.insert(id);
+        else
+            copy.HiddenDeviceIds.erase(id);
+        if (IsDlgButtonChecked(w, IDC_DEV_BAR) == BST_CHECKED)
+            copy.BarHiddenDeviceIds.erase(id);
+        else
+            copy.BarHiddenDeviceIds.insert(id);
+        auto index = [w](int control) {
+            return std::max(0, int(SendDlgItemMessageW(w, control, CB_GETCURSEL, 0, 0)));
+        };
+        DeviceStyle style;
+        if (int skin = index(IDC_DEV_SKIN))
+            style.skin = Skin(skin - 1);
+        if (int num = index(IDC_DEV_NUM))
+            style.showNumber = num == 1;
+        style.icon = DeviceIcon(index(IDC_DEV_ICON));
+        style.normalColorHex = normalColor;
+        if (style.isDefault())
+            copy.DeviceStyles.erase(id);
+        else
+            copy.DeviceStyles[id] = std::move(style);
+    }
+    void updateBarEnabled(HWND w) const {
+        EnableWindow(GetDlgItem(w, IDC_DEV_BAR), selected >= 0 && IsDlgButtonChecked(w, IDC_HIDE) != BST_CHECKED);
+    }
+    void select(HWND w) {
+        store(w);
+        selected = int(SendDlgItemMessageW(w, IDC_LIST, LB_GETCURSEL, 0, 0));
+        view.invalidate(IDC_DEV_PREVIEW);
+        if (selected < 0)
+            return;
+        const auto& id = devices[selected].id;
+        auto it = copy.DeviceAliases.find(id);
+        SetDlgItemTextW(w, IDC_ALIAS, it == copy.DeviceAliases.end() ? L"" : it->second.c_str());
+        CheckDlgButton(w, IDC_HIDE, copy.HiddenDeviceIds.contains(id) ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(w, IDC_DEV_BAR, copy.BarHiddenDeviceIds.contains(id) ? BST_UNCHECKED : BST_CHECKED);
+        updateBarEnabled(w);
+        DeviceStyle style;
+        if (auto saved = copy.styleFor(id))
+            style = *saved;
+        SendDlgItemMessageW(w, IDC_DEV_SKIN, CB_SETCURSEL, style.skin ? int(*style.skin) + 1 : 0, 0);
+        SendDlgItemMessageW(w, IDC_DEV_ICON, CB_SETCURSEL, int(style.icon), 0);
+        SendDlgItemMessageW(w, IDC_DEV_NUM, CB_SETCURSEL, !style.showNumber ? 0 : *style.showNumber ? 1 : 2, 0);
+        normalColor = style.normalColorHex;
+        refreshColor(w);
+    }
+};
+INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    auto m = reinterpret_cast<Manager*>(GetWindowLongPtrW(w, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        m = reinterpret_cast<Manager*>(lp);
+        SetWindowLongPtrW(w, DWLP_USER, lp);
+        m->view.init(w, m->copy);
+        SendDlgItemMessageW(w, IDC_ALIAS, EM_SETLIMITTEXT, 100, 0);
+        SendDlgItemMessageW(w, IDC_DEV_SKIN, CB_ADDSTRING, 0, LPARAM(L"跟随全局"));
+        for (auto name : skinNames)
+            SendDlgItemMessageW(w, IDC_DEV_SKIN, CB_ADDSTRING, 0, LPARAM(name));
+        for (auto name : {L"自动识别", L"鼠标", L"键盘", L"耳机"})
+            SendDlgItemMessageW(w, IDC_DEV_ICON, CB_ADDSTRING, 0, LPARAM(name));
+        for (auto name : {L"跟随全局", L"显示数字", L"仅显示图标"})
+            SendDlgItemMessageW(w, IDC_DEV_NUM, CB_ADDSTRING, 0, LPARAM(name));
+        for (auto& d : m->devices) {
+            Str label = d.name + L"  ·  PID " + hex(d.pid, 4) + L" / " + hex(d.slot) +
+                        (d.online ? L"" : L"  (离线)");
+            SendDlgItemMessageW(w, IDC_LIST, LB_ADDSTRING, 0, LPARAM(label.c_str()));
+        }
+        if (m->devices.empty()) {
+            SendDlgItemMessageW(w, IDC_LIST, LB_ADDSTRING, 0,
+                                LPARAM(L"尚未发现设备，请唤醒设备后重新扫描。"));
+            for (int id : {IDC_LIST, IDC_ALIAS, IDC_HIDE, IDC_DEV_BAR, IDC_DEV_SKIN, IDC_DEV_ICON, IDC_DEV_NUM,
+                           IDC_DEV_COLOR, IDC_DEV_COLOR_RESET})
+                EnableWindow(GetDlgItem(w, id), FALSE);
+        } else {
+            SendDlgItemMessageW(w, IDC_LIST, LB_SETCURSEL, 0, 0);
+            m->select(w);
+        }
+        m->measure(w);
+        return TRUE;
+    }
+    if (!m)
+        return FALSE;
+    if (msg == WM_APP)
+        m->measure(w);
+    if (msg == WM_DRAWITEM) {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if (wp == IDC_DEV_COLOR)
+            drawColorButton(item, m->swatch(), m->normalColor.empty() ? L"跟随全局" : m->normalColor, false);
+        else if (wp == IDC_DEV_PREVIEW)
+            m->view.preview(item, m->copy, m->selected < 0 ? nullptr : &m->devices[m->selected]);
+        else
+            m->view.button(item);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wp), code = HIWORD(wp);
+        if (id == IDOK || id == IDCANCEL) {
+            if (id == IDOK)
+                m->store(w);
+            EndDialog(w, id);
+        } else if (ui::isBackdrop(id) && code == BN_CLICKED) {
+            m->view.backdrop = id;
+            m->view.refreshPreview(IDC_DEV_PREVIEW);
+            m->view.invalidate(IDC_DEV_COLOR);
+        } else if (id == IDC_LIST && code == LBN_SELCHANGE)
+            m->select(w);
+        else if (id == IDC_HIDE && code == BN_CLICKED)
+            m->updateBarEnabled(w);
+        else if ((code == CBN_SELCHANGE && (id == IDC_DEV_SKIN || id == IDC_DEV_ICON || id == IDC_DEV_NUM)) ||
+                 (code == BN_CLICKED && (id == IDC_DEV_COLOR || id == IDC_DEV_COLOR_RESET))) {
+            if (id == IDC_DEV_COLOR && !chooseColor(w, m->normalColor, m->swatch(), m->custom))
+                return TRUE;
+            if (id == IDC_DEV_COLOR_RESET)
+                m->normalColor.clear();
+            m->store(w);
+            m->refreshColor(w);
+            m->view.invalidate(IDC_DEV_PREVIEW);
+        }
+        return TRUE;
+    }
+    return m->view.message(msg, wp, lp);
+}
+} // namespace
+bool deviceManagerDialog(HWND owner, Settings& s, Devices devices) {
+    Manager m{s, std::move(devices)};
+    if (DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_DEVICES), owner, proc, LPARAM(&m)) != IDOK)
+        return false;
+    s.DeviceAliases = std::move(m.copy.DeviceAliases);
+    s.HiddenDeviceIds = std::move(m.copy.HiddenDeviceIds);
+    s.BarHiddenDeviceIds = std::move(m.copy.BarHiddenDeviceIds);
+    s.DeviceStyles = std::move(m.copy.DeviceStyles);
+    return true;
+}

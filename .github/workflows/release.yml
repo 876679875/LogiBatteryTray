@@ -1,0 +1,48 @@
+name: Windows release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test x64 release
+        shell: cmd
+        run: call build.bat test
+      - name: Publish standalone executable and update manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(Get-ChildItem build/LogiBatteryTray_v*.exe)
+          if ($files.Count -ne 1) { throw 'Expected one release binary' }
+          if ($files[0].BaseName -ne "LogiBatteryTray_$env:GITHUB_REF_NAME") {
+            throw 'Executable version must match the release tag'
+          }
+          $exe = $files[0].FullName
+          $version = (Get-Item $exe).VersionInfo.FileVersion
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $tag = $env:GITHUB_REF_NAME
+          $file = $files[0].Name
+          $changes = (Get-Content -Raw -Encoding utf8 CHANGELOG.md) -split '(?m)^## ' |
+            Where-Object { $_.StartsWith("$tag`n") -or $_.StartsWith("$tag`r`n") } |
+            Select-Object -First 1
+          $notes = if ($changes) {
+            ($changes -split '\r?\n' | Where-Object { $_ -like '- *' } | Select-Object -First 3) -join "`n"
+          } else {
+            "LogiBatteryTray $tag，详细更新内容见 GitHub Releases。"
+          }
+          $manifest = [ordered]@{
+            version = $version
+            tag = $tag
+            file = $file
+            url = "https://github.com/ck0119/LogiBatteryTray/releases/download/$tag/$file"
+            sha256 = $hash
+            notes = $notes
+          }
+          $manifest | ConvertTo-Json | Set-Content -LiteralPath build/update.json -Encoding utf8NoBOM
+          gh release create "$env:GITHUB_REF_NAME" $exe build/update.json --verify-tag --generate-notes --title "LogiBatteryTray $env:GITHUB_REF_NAME"

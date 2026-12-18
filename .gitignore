@@ -1,0 +1,13 @@
+/build/
+/.vs/
+/out/
+/settings.json
+*.obj
+*.res
+*.pdb
+*.ilk
+*.user
+*.suo
+*.tmp
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,564 @@
+#include "renderer.h"
+#include "dialog_ui.h"
+#include "updater.h"
+#include "tray_app.h"
+#include "upgrade_manager.h"
+#include <cassert>
+#include <fstream>
+#include <iostream>
+
+void updaterTest() {
+    constexpr Version local{2, 1}, newer{2, 2};
+    assert(currentVersion() >= local && productVersion(exePath()) == currentVersion());
+    for (auto text : {L"2.2", L"v2.2.0", L"V2.2.0.0"})
+        assert(parseVersion(text) == newer);
+    assert((parseVersion(L"65535.0.17.65535") == Version{65535, 0, 17, 65535}));
+    assert(parseVersion(L"2.1.0.1") > local && parseVersion(L"2.1.1") > parseVersion(L"2.1.0.65535"));
+    for (auto text : {L"", L"v", L"1", L".1", L"1.", L"1..0", L"1.2.", L"1.2.3.4.", L"1.2.3.4.5",
+                      L"vV1.2", L"1.2a", L"1.2-beta", L" 1.2", L"1.2 ", L"+1.2", L"1.-2", L"65536.1",
+                      L"0.65536", L"0.1.65536", L"0.1.2.65536", L"1.9999999999999999999999"})
+        assert(!parseVersion(text));
+    assert(sha256Hex(nullptr, 0) == L"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert(sha256Hex("abc", 3) == L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    std::string large(1000000, 'a');
+    assert(sha256Hex(large.data(), large.size()) ==
+           L"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+
+    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.2.exe";
+    const std::string valid = R"({"version":"2.2.0.0","tag":"v2.2","file":")" + file +
+        R"(","url":"https://github.com/ck0119/LogiBatteryTray/releases/download/v2.2/)" + file +
+        R"(","sha256":")" + sha + R"(","notes":"修复\n\u66f4新"})";
+    auto change = [&](const std::string& key, const std::string& value) {
+        auto copy = valid;
+        return copy.replace(copy.find(key), key.size(), value);
+    };
+    auto release = parseUpdateManifest(valid, local);
+    assert(release && release->version == newer && release->tag == L"v2.2" &&
+           release->notes == L"修复\n更新" && release->sha256 == Str(64, L'a'));
+    assert(parseUpdateManifest(change("github.com/ck0119", "GitHub.COM/CK0119"), local));
+    auto noNotes = parseUpdateManifest(valid.substr(0, valid.find(",\"notes\"")) + "}", local);
+    assert(noNotes && noNotes->notes.empty());
+    assert(!parseUpdateManifest(valid, newer) && !parseUpdateManifest(valid, Version{3, 0}));
+    auto reject = [&](const std::string& bytes) { assert(!parseUpdateManifest(bytes, local)); };
+    reject("{}");
+    reject(valid + "x");
+    reject(valid + std::string(256 * 1024, ' '));
+    reject(change("2.2.0.0", "2.x"));
+    reject(change("{", R"({"version":"2.2",)"));
+    reject(change(R"("tag":"v2.2")", R"("tag":null)"));
+    reject(change(R"("notes":)", R"("notes":5,"other":)"));
+    for (auto key : {"version", "tag", "file", "url", "sha256"})
+        reject(change(key, "missing"));
+    for (auto bad : {"http://github.com", "https://github.com.evil", "https://github.com@evil",
+                     "https://example.com", "https://github.com ", "https://github.com\\t"})
+        reject(change("https://github.com", bad));
+    reject(change("ck0119", "other"));
+    reject(change("download/v2.2/", "download/v2.3/"));
+    reject(change(file, "LogiBatteryTray_v2.3.exe"));
+    reject(change("LogiBatteryTray/releases", "OtherRepo/releases"));
+    for (auto bad : {"../", ".%2e/", "%2E%2E/", "a b/", "\\n", "\\u0000", "\\u007f", "\\\\", "?"})
+        reject(change("download/", std::string("download/") + bad));
+    for (auto bad : {"../LogiBatteryTray_v2.exe", "LogiBatteryTray_v..exe", "LogiBatteryTray_v1/2.exe",
+                     "LogiBatteryTray_v1\\\\2.exe", "LogiBatteryTray_vC:2.exe", "LogiBatteryTray_v1:2.exe",
+                     "LogiBatteryTray_v.exe", "Other_v2.2.exe", "LogiBatteryTray_v2.exe.bat"}) {
+        auto bytes = change(file, bad);
+        bytes.replace(bytes.rfind(file), file.size(), bad);
+        reject(bytes);
+    }
+    reject(change(sha, sha.substr(1)));
+    reject(change(sha, sha + "0"));
+    reject(change(sha, "g" + sha.substr(1)));
+    Handle stop(CreateEventW(nullptr, TRUE, TRUE, nullptr));
+    assert(stop && checkForUpdate(stop.get()).status == UpdateCheckResult::Error);
+    assert(!downloadUpdate(*release, stop.get()).error.empty());
+}
+
+void hoverTest() {
+    for (int id : {IDD_APPEARANCE, IDD_DEVICES}) {
+        Window dialog(CreateDialogParamW(instance(), MAKEINTRESOURCEW(id), nullptr, nullptr, 0));
+        assert(dialog);
+        ui::DialogUi view;
+        view.init(dialog.get(), Settings{});
+        int count = 0;
+        for (HWND child = GetWindow(dialog.get(), GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            wchar_t name[32]{};
+            GetClassNameW(child, name, 32);
+            bool ownerDraw = !_wcsicmp(name, L"Button") &&
+                             (GetWindowLongW(child, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW;
+            DWORD_PTR data = 0;
+            assert(bool(GetWindowSubclass(child, ui::buttonProc, 1, &data)) == ownerDraw);
+            if (!ownerDraw)
+                continue;
+            ++count;
+            auto cursor = GetCursor();
+            assert(SendMessageW(child, WM_SETCURSOR, WPARAM(child), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)));
+            assert(GetCursor() == LoadCursorW(nullptr, IDC_HAND));
+            SetCursor(cursor);
+            SendMessageW(child, WM_MOUSEMOVE, 0, 0);
+            assert(ui::isHovered(child));
+            DRAWITEMSTRUCT item{};
+            item.hwndItem = child;
+            item.CtlID = GetDlgCtrlID(child);
+            bool accent = item.CtlID == IDOK;
+            assert(ui::buttonColors(item).fill.GetValue() == (accent ? 0xff1475c9 : 0xffeef4fc));
+            if (ui::isPill(item.CtlID))
+                assert(ui::buttonColors(item, true).fill.GetValue() == 0xffdcebff);
+            item.itemState = ODS_SELECTED;
+            assert(ui::buttonColors(item).fill.GetValue() == (accent ? 0xff0055a1 : 0xffdfebfa));
+            SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+            assert(!ui::isHovered(child));
+            SendMessageW(child, WM_MOUSEMOVE, 0, 0);
+            SendMessageW(child, WM_CAPTURECHANGED, 0, 0);
+            assert(!ui::isHovered(child));
+            SendMessageW(child, WM_MOUSEMOVE, 0, 0);
+            EnableWindow(child, FALSE);
+            SendMessageW(child, WM_MOUSEMOVE, 0, 0);
+            assert(!ui::isHovered(child));
+            item.itemState = ODS_DISABLED | ODS_SELECTED;
+            assert(ui::buttonColors(item).fill.GetValue() == 0xfff3f4f6);
+            EnableWindow(child, TRUE);
+        }
+        assert(count == (id == IDD_APPEARANCE ? 17 : 7));
+        HWND ok = GetDlgItem(dialog.get(), IDOK);
+        SendMessageW(ok, WM_MOUSEMOVE, 0, 0);
+        dialog = {};
+        assert(!ui::isHovered(ok));
+    }
+}
+
+void settingsTest() {
+    assert(Settings{}.skin == Skin::MouseGlyph);
+    auto defaults = Settings::parse("{}");
+    assert(defaults && defaults->skin == Skin::MouseGlyph && defaults->BarHiddenDeviceIds.empty());
+    std::ifstream file("settings.sample.json", std::ios::binary);
+    std::string sample(std::istreambuf_iterator<char>{file}, {});
+    auto old = Settings::parse(sample);
+    assert(old && old->skin == Skin::MouseGlyph &&
+           old->PrimaryDeviceId == L"vid_046d&pid_c547&mi_02#a&2bf54a0f&0:01");
+    auto migrated = Settings::parse(sample, true);
+    assert(migrated && migrated->BarHiddenDeviceIds.empty() && old->BarHiddenDeviceIds.empty());
+    assert(old->EnableLowBatteryNotification && old->HiddenDeviceIds.empty() && old->DeviceStyles.empty());
+    old->DeviceAliases[L"mouse:FF"] = L"罗技 🚀 \t\n\"GPW2\" \\";
+    old->HiddenDeviceIds.insert(L"keyboard:01");
+    old->ShowBatteryNumber = false;
+    old->BarGapFromTray = 7600;
+    assert(defaults->AutoCheckUpdates && old->AutoCheckUpdates && migrated->AutoCheckUpdates);
+    auto enabled = Settings::parse(old->json());
+    assert(enabled && enabled->AutoCheckUpdates);
+    old->AutoCheckUpdates = false;
+    old->EnableLowBatteryNotification = false;
+    auto data = old->json();
+    auto restored = Settings::parse(data);
+    assert(restored && restored->json() == data &&
+           restored->DeviceAliases.at(L"MOUSE:ff") == old->DeviceAliases.at(L"mouse:FF"));
+    auto strict = Settings::parse(data, true);
+    assert(strict && !strict->AutoCheckUpdates && !restored->AutoCheckUpdates);
+    assert(restored->HiddenDeviceIds.contains(L"Keyboard:01") && restored->BarGapFromTray == 7600 &&
+           !restored->ShowBatteryNumber && !restored->EnableLowBatteryNotification);
+    assert(!Settings::parse("{\"Skin\":") && !Settings::parse("{\"bad\":\"\\uD800\"}"));
+    auto clamped = Settings::parse(
+        R"({"BarGapFromTray":9000,"LowBatteryThreshold":0,"BarFontSize":35,"Skin":0,"FontFamilyName":"\uD83D\uDE80"})");
+    assert(clamped && clamped->BarGapFromTray == 8000 && clamped->LowBatteryThreshold == 5 &&
+           clamped->BarFontSize == 20 && clamped->skin == Skin::FluentBattery &&
+           clamped->FontFamilyName == L"🚀");
+    Settings p;
+    assert(p.matchesPreset(0) && !p.matchesPreset(1));
+    for (int i = 0; i < int(std::size(presets)); i++) {
+        p.preset(i);
+        for (int j = 0; j < int(std::size(presets)); j++)
+            assert(p.matchesPreset(j) == (i == j));
+    }
+    p.ChargingColorHex = L"#123456";
+    for (int j = 0; j < int(std::size(presets)); j++)
+        assert(!p.matchesPreset(j));
+}
+void barHiddenIdsTest() {
+    Settings s;
+    s.BarHiddenDeviceIds = {L"Mouse:AA", L"耳机\"\\"};
+    s.HiddenDeviceIds.insert(L"keyboard");
+    auto data = s.json();
+    assert(data.find(R"("BarHiddenDeviceIds": [)") != std::string::npos);
+    for (bool strict : {false, true}) {
+        auto parsed = Settings::parse(data, strict);
+        assert(parsed && parsed->json() == data && parsed->BarHiddenDeviceIds == s.BarHiddenDeviceIds);
+        assert(parsed->BarHiddenDeviceIds.contains(L"MOUSE:aa") && !parsed->HiddenDeviceIds.contains(L"mouse:aa"));
+        assert(parsed->HiddenDeviceIds.contains(L"Keyboard") && !parsed->BarHiddenDeviceIds.contains(L"keyboard"));
+        auto legacy = Settings::parse(R"({"ShowSeparateIcons":true,"Skin":"Ring"})", strict);
+        assert(legacy && legacy->skin == Skin::Ring && legacy->BarHiddenDeviceIds.empty());
+    }
+    auto document = [](const char* ids) {
+        return std::string(R"({"ShowSeparateIcons":true,"Skin":"Ring","BarHiddenDeviceIds":)") + ids + "}";
+    };
+    assert(Settings::parse(document("[]"), true));
+    for (auto invalid : {"null", "42", "false", "{}", R"("mouse")", R"([""])", R"(["a",null])",
+                         R"(["a",1])", R"([{}])", R"([[]])", R"(["a\u0000b"])"})
+        assert(!Settings::parse(document(invalid), true));
+}
+void deviceStylesTest() {
+    Settings s;
+    assert(DeviceStyle{}.isDefault() && !s.styleFor(L"missing"));
+    s.DeviceStyles[L"pruned"] = {};
+    s.DeviceStyles[L"Mouse:AA"] = {Skin::MouseGlyph, false, DeviceIcon::Keyboard, L"#AB12CD"};
+    s.DeviceStyles[L"耳机\"\\"] = {Skin::DigitsOnly, true, DeviceIcon::Headset, {}};
+    s.DeviceStyles[L"number"].showNumber = false;
+    s.DeviceStyles[L"icon"].icon = DeviceIcon::Mouse;
+    auto data = s.json();
+    assert(data.find("pruned") == std::string::npos && data.find(R"("Auto")") == std::string::npos);
+    assert(data.find(R"("number": {"ShowBatteryNumber": false})") != std::string::npos);
+    assert(data.find(R"("icon": {"DeviceIcon": "Mouse"})") != std::string::npos);
+    assert(data.find(R"("Mouse:AA": {"Skin": "MouseGlyph")") != std::string::npos);
+    for (bool strict : {false, true}) {
+        auto parsed = Settings::parse(data, strict);
+        assert(parsed && parsed->DeviceStyles.size() == 4 && parsed->json() == data);
+        auto ds = parsed->styleFor(L"MOUSE:aa");
+        assert(ds && ds->skin == Skin::MouseGlyph && ds->showNumber == false &&
+               ds->icon == DeviceIcon::Keyboard && ds->normalColorHex == L"#AB12CD");
+        assert(parsed->DeviceStyles.at(L"耳机\"\\").showNumber == true);
+        assert(!parsed->DeviceStyles.at(L"ICON").showNumber);
+    }
+    auto document = [](const char* styles) {
+        return std::string(R"({"ShowTaskbarBar":true,"Skin":"Ring","DeviceStyles":)") + styles + "}";
+    };
+    auto compact = Settings::parse(document(
+        R"({"empty":{},"auto":{"DeviceIcon":"Auto"},"A":{"NormalColorHex":"#ab00Ef"}})"), true);
+    assert(compact && compact->DeviceStyles.size() == 1 &&
+           compact->DeviceStyles.at(L"a").normalColorHex == L"#AB00EF");
+    auto partial = Settings::parse(document(
+        R"({"bad":1,"":{"Skin":"Ring"},"ok":{"Skin":"bad","ShowBatteryNumber":false,"NormalColorHex":"red"}})"));
+    assert(partial && partial->DeviceStyles.size() == 1 && partial->styleFor(L"ok") &&
+           partial->styleFor(L"ok")->showNumber == false && !partial->styleFor(L"ok")->skin &&
+           partial->styleFor(L"ok")->normalColorHex.empty());
+    for (auto invalid : {"null", "42", "false", "[]", R"("oops")", R"({"":{}})", R"({"a":null})",
+                         R"({"a":[]})", R"({"a\u0000b":{}})", R"({"a":{"Skin":"Ring\u0000x"}})",
+                         R"({"a":{"Skin":0}})", R"({"a":{"Skin":"Unknown"}})", R"({"a":{"Skin":null}})",
+                         R"({"a":{"DeviceIcon":1}})", R"({"a":{"DeviceIcon":"Speaker"}})",
+                         R"({"a":{"ShowBatteryNumber":"false"}})", R"({"a":{"ShowBatteryNumber":0}})",
+                         R"({"a":{"NormalColorHex":true}})", R"({"a":{"NormalColorHex":"#GG00ff"}})",
+                         R"({"a":{"NormalColorHex":"112233"}})", R"({"a":{"NormalColorHex":"#11223344"}})",
+                         R"({"a":{"unknown":true}})"})
+        assert(!Settings::parse(document(invalid), true));
+}
+void grammarTest() {
+    auto extra = Settings::parse(
+        R"({"PollIntervalSeconds":90,"extra":[1.5,0,-0,-0.02e+3,1E-9,1e999999,12345678901234567890]})");
+    assert(extra && extra->PollIntervalSeconds == 90);
+    for (auto token : {"01", "-00", "+1", "-", ".1", "1.", "1.e2", "1e", "1e+", "1E--2", "1 2",
+                       "NaN", "Infinity", "0x12", "1.0.1", "1e2e3", "- 1"})
+        assert(!Settings::parse(std::string(R"({"extra":)") + token + "}"));
+    for (auto token : {"1.5", "2e2", "2147483648", "-2147483649", "99999999999999999999"})
+        assert(!Settings::parse(std::string(R"({"PollIntervalSeconds":)") + token + "}"));
+    auto bounds = Settings::parse(R"({"BarGapFromTray":-2147483648,"PollIntervalSeconds":2147483647})");
+    assert(bounds && bounds->BarGapFromTray == -400 && bounds->PollIntervalSeconds == 3600);
+    for (auto json : {R"({"PrimaryDeviceId":"abc\u0000def"})", R"({"HiddenDeviceIds":["a\u0000"]})",
+                      R"({"DeviceAliases":{"x\u0000y":"alias"}})", R"({"DeviceAliases":{"x":"a\u0000b"}})",
+                      R"({"FontFamilyName":"Font\u0000suffix"})", R"({"Skin":"Ring\u0000x"})"})
+        assert(!Settings::parse(json));
+    auto literal = Settings::parse(R"({"PrimaryDeviceId":"a\\u0000b"})");
+    assert(literal && literal->PrimaryDeviceId == L"a\\u0000b");
+}
+void migrationTest() {
+    Str dir = folder(exePath()) + L"migration-test-" + std::to_wstring(GetCurrentProcessId());
+    assert(CreateDirectoryW(dir.c_str(), nullptr));
+    Str source = dir + L"\\old.json", target = dir + L"\\settings.json", backup = target + L".bak";
+    auto create = [](const Str& path, const std::string& bytes) {
+        Handle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr,
+                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        DWORD n = 0;
+        assert(file && WriteFile(file.get(), bytes.data(), DWORD(bytes.size()), &n, nullptr) &&
+               n == bytes.size());
+        return file;
+    };
+    auto contents = [](const Str& path) {
+        std::ifstream file(path.c_str(), std::ios::binary);
+        assert(file);
+        return std::string(std::istreambuf_iterator<char>{file}, {});
+    };
+    for (auto json : {"{}", "{", R"({"other":42})", R"({"Skin":"Ring","FontBold":true})",
+                      R"({"ShowTaskbarBar":true,"Skin":9})", R"({"PrimaryDeviceId":123,"Skin":1})",
+                      R"({"ShowTaskbarBar":true,"PollIntervalSeconds":"60"})",
+                      R"({"ShowTaskbarBar":true,"Skin":0,"DeviceAliases":{"a":1}})"}) {
+        auto file = create(source, json);
+        assert(!SettingsMigration::valid(file.get()));
+        SettingsMigration migration;
+        assert(!migration.copy(file.get(), target));
+        assert(GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES);
+        file = {};
+        assert(contents(source) == json && DeleteFileW(source.c_str()));
+    }
+    const std::string legacy = "\xef\xbb\xbf"
+        R"({"PrimaryDeviceId":null,"Skin":1,"PollIntervalSeconds":120,"extra":1.25e-4})";
+    {
+        create(source, legacy);
+        auto original = upgrade::openFile(source, FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        assert(original && MoveFileW(source.c_str(), target.c_str()));
+        create(source, legacy); // Identical bytes, different file. Cleanup must reject the replacement.
+        assert(!upgrade::reopenChecked(source, original.get(), GENERIC_READ | DELETE));
+        assert(contents(source) == legacy && DeleteFileW(source.c_str()));
+        assert(MoveFileW(target.c_str(), source.c_str()));
+        auto file = upgrade::reopenChecked(source, original.get(), GENERIC_READ | DELETE);
+        assert(file && !MoveFileW(source.c_str(), target.c_str()));
+        assert(SettingsMigration::valid(file.get()));
+        SettingsMigration migration;
+        create(backup, "existing backup");
+        assert(!migration.copy(file.get(), target) && contents(backup) == "existing backup");
+        assert(GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES && DeleteFileW(backup.c_str()));
+        create(target, "existing target");
+        assert(!migration.copy(file.get(), target) && contents(target) == "existing target");
+        assert(DeleteFileW(target.c_str()));
+        assert(migration.copy(file.get(), target));
+        assert(!DeleteFileW(target.c_str()) && !DeleteFileW(backup.c_str()));
+        assert(deleteByHandle(file.get()));
+    }
+    assert(GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES);
+    assert(contents(target) == legacy && contents(backup) == legacy);
+    assert(loadSettings(target, {}).skin == Skin::MouseGlyph);
+    auto fallback = [&](const char* json) {
+        auto file = create(source, json);
+        FILETIME future{0, 0x02000000};
+        assert(SetFileTime(file.get(), nullptr, nullptr, &future));
+    };
+    fallback(R"({"PollIntervalSeconds":180})");
+    assert(loadSettings(target, source).PollIntervalSeconds == 180);
+    assert(loadSettings(source, target).PollIntervalSeconds == 180);
+    assert(DeleteFileW(source.c_str()));
+    fallback("{");
+    assert(loadSettings(target, source).PollIntervalSeconds == 120);
+    assert(DeleteFileW(source.c_str()) && DeleteFileW(target.c_str()) && DeleteFileW(backup.c_str()));
+    assert(RemoveDirectoryW(dir.c_str()));
+}
+void protocolTest() {
+    assert(containerKey(L"\\\\?\\hid#VID_046D&PID_C547&MI_02&Col01#a&2bf54a0f&0&0000#{guid}") ==
+           L"vid_046d&pid_c547&mi_02#a&2bf54a0f&0");
+    Target d;
+    d.feature = 0x1004;
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 92, 0, 0}) && d.percent == 92 && !d.approx);
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 4, 2}) && d.percent == 50 && d.approx &&
+           d.charge == Charge::Slow);
+    d.soc = true;
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 0}) && d.percent == 0 && !d.approx);
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 1, 1}) && d.percent == 0 && !d.approx && d.charging());
+    d.soc = false;
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 1, 0}) && d.percent == 5 && d.approx);
+    assert(!decodeBattery(d, {0x11, 1, 5, 0, 255, 0, 1}) && d.percent == 5 && d.charging());
+    assert(!decodeBattery(d, {0x11, 1, 5, 0, 255, 255, 0}));
+    d = {};
+    d.feature = 0x1004;
+    assert(!decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 3}) && d.percent == -1 && d.charge == Charge::Full);
+    d.feature = 0x1001;
+    assert(decodeBattery(d, {0x10, 1, 5, 0, 0x0e, 0xe3, 0x81}) && d.mv == 3811 && d.percent == 50 &&
+           d.approx && d.charge == Charge::Full);
+    assert(!decodeBattery(d, {}) && !decodeBattery(d, {0x11, 1, 5, 0, 255, 255, 0}) && d.percent == 50);
+    d.feature = 0x1000;
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 42, 0, 0}) && d.percent == 42 && !d.approx);
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 1}) && d.percent == 42 && d.charging());
+}
+void transferTest() {
+    // A private overlapped pipe exercises cancellation without opening a HID device.
+    Str name = L"\\\\.\\pipe\\LogiBatteryTray-test-" + std::to_wstring(GetCurrentProcessId());
+    Handle writer(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 64, 64, 0, nullptr));
+    Handle reader(CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
+                              nullptr));
+    Handle cancel(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    assert(reader && writer && cancel);
+    Report report{};
+    assert(ReadReport(reader.get(), report, 7, cancel.get(), 5) == 0);
+    DWORD n = 0;
+    assert(WriteFile(writer.get(), "1234567", 7, &n, nullptr) && n == 7);
+    assert(ReadReport(reader.get(), report, 7, cancel.get(), 500) == 7);
+    assert(memcmp(report.data(), "1234567", 7) == 0);
+    std::jthread signal([&] {
+        Sleep(10);
+        SetEvent(cancel.get());
+    });
+    assert(ReadReport(reader.get(), report, 7, cancel.get(), 1000) == -1);
+}
+void cycleTest() {
+    LowAlerts alerts;
+    Settings s;
+    Device d = exampleDevice(2, 20);
+    d.id = L"device";
+    assert(alerts.due(d, s));
+    alerts.delivered({d.id});
+    d.percent = 24;
+    assert(!alerts.due(d, s));
+    d.percent = 18;
+    assert(!alerts.due(d, s));
+    d.percent = 25;
+    assert(!alerts.due(d, s));
+    d.percent = 18;
+    assert(alerts.due(d, s));
+    alerts.delivered({d.id});
+    d.charge = Charge::Charging;
+    assert(!alerts.due(d, s));
+    d.charge = Charge::Discharging;
+    assert(alerts.due(d, s));
+    d.online = false;
+    assert(!alerts.due(d, s));
+    d.online = true;
+    s.EnableLowBatteryNotification = false;
+    assert(!alerts.due(d, s));
+}
+Devices examples(int state) {
+    Devices devices(3, exampleDevice(state));
+    devices[0].id = L"mouse";
+    devices[0].type = 3;
+    devices[1].id = L"keyboard";
+    devices[1].type = 0;
+    devices[2].id = L"headset";
+    devices[2].type = 8;
+    return devices;
+}
+std::array<DWORD, 24 * 24> iconPixels(const Device& d, const Settings& s) {
+    auto icon = renderIcon(d, 24, s);
+    ICONINFO info{};
+    assert(icon && GetIconInfo(icon.get(), &info));
+    BitmapHandle mask(info.hbmMask), bmp(info.hbmColor);
+    MemoryDC dc(CreateCompatibleDC(nullptr));
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bi.bmiHeader.biHeight = 24;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    std::array<DWORD, 24 * 24> pixels{};
+    assert(GetDIBits(dc.get(), bmp.get(), 0, 24, pixels.data(), &bi, DIB_RGB_COLORS) == 24);
+    return pixels;
+}
+void layoutTest() {
+    Settings s;
+    s.IconTheme = themes[1];
+    s.skin = Skin::MouseGlyph;
+    s.ShowBatteryNumber = false;
+    auto devices = examples(0);
+    auto& d = devices.front();
+    for (auto type : {0, 2, 3, 8, 14, 15, 255}) {
+        d.type = BYTE(type);
+        UINT expected = type == 0 || type == 2 ? 24 : type == 3 || type == 255 ? 16 : 20;
+        assert(renderBar({d}, 48, s)->GetWidth() == 16 + expected);
+    }
+    auto& style = s.DeviceStyles[L"MOUSE"];
+    style.icon = DeviceIcon::Keyboard;
+    assert(renderBar({d}, 48, s)->GetWidth() == 40);
+    assert(iconPixels(d, s) == iconPixels(devices[1], s));
+    style.icon = DeviceIcon::Headset;
+    assert(renderBar({d}, 48, s)->GetWidth() == 36);
+    assert(iconPixels(d, s) == iconPixels(devices[2], s));
+    style.icon = DeviceIcon::Mouse;
+    assert(iconPixels(d, s) != iconPixels(devices[1], s));
+    for (int state = 0; state < 4; ++state) {
+        auto mouse = examples(state).front();
+        auto before = iconPixels(mouse, s);
+        style.normalColorHex = L"#50A0FF";
+        assert((iconPixels(mouse, s) != before) == (state == 0));
+        style.normalColorHex.clear();
+    }
+    assert(renderBar(devices, 48, s)->GetWidth() == 16 + 16 + 24 + 20 + 2 * 12);
+    style.skin = Skin::FluentBattery;
+    auto battery = iconPixels(d, s);
+    style.skin = Skin::DigitsOnly;
+    assert(renderBar({d}, 48, s)->GetWidth() == 16 + 24); // Hidden digits fall back to FluentBattery.
+    assert(iconPixels(d, s) == battery);
+    style.showNumber = true;
+    assert(iconPixels(d, s) != battery);
+    style.normalColorHex = L"#FF0000";
+    s.DeviceStyles[L"headset"] = {Skin::DigitsOnly, true, DeviceIcon::Auto, L"#00FF00"};
+    d.percent = devices.back().percent = 100;
+    s.BarFontSize = 18;
+    auto digits = renderBar({d}, 48, s);
+    auto mixed = renderBar(devices, 48, s);
+    int span = int(digits->GetWidth()) - 16;
+    assert(int(mixed->GetWidth()) == 16 + 2 * span + 24 + 2 * 12);
+    // Each digits-only track spans its own label, with a keyboard and two gaps in between.
+    auto pixel = [&](int x, int y) {
+        Gdiplus::Color c;
+        assert(mixed->GetPixel(x, y, &c) == Gdiplus::Ok);
+        return c;
+    };
+    int left = 8, right = 8 + span + 48;
+    bool tracks = false;
+    for (int y = 24; y < 40; ++y) {
+        auto a = pixel(left + 4, y), b = pixel(right + span - 5, y);
+        if (a.GetAlpha() > 200 && a.GetR() > 240 && b.GetAlpha() > 200 && b.GetG() > 240) {
+            assert(pixel(left + span + 6, y).GetAlpha() < 5 && pixel(right - 6, y).GetAlpha() < 5);
+            tracks = true;
+        }
+    }
+    assert(tracks);
+}
+void renderTest() {
+    Settings s;
+    s.FontFamilyName = L"Nonexistent Test Font";
+    auto pass = [&] {
+        for (int k = 0; k < 5; k++)
+            for (int j = 0; j < 4; j++) {
+                s.skin = Skin(k);
+                auto d = exampleDevice(j);
+                auto icon = renderIcon(d, 24, s);
+                assert(icon);
+                auto bmp = renderBar({d}, 48, s);
+                assert(bmp->GetHeight() == 40 && bmp->GetWidth() >= 44);
+                s.ShowBatteryNumber = false;
+                auto group = renderBar({d, d}, 96, s, true);
+                assert(group->GetHeight() == 80 && group->GetWidth() > 60);
+                s.ShowBatteryNumber = true;
+            }
+        Settings mixed;
+        mixed.skin = Skin::MouseGlyph;
+        mixed.DeviceStyles[L"MOUSE"] = {Skin::DigitsOnly, true, DeviceIcon::Auto, L"#26CD8E"};
+        mixed.DeviceStyles[L"keyboard"] = {Skin::Ring, false, DeviceIcon::Auto, {}};
+        mixed.DeviceStyles[L"headset"].icon = DeviceIcon::Keyboard;
+        s.skin = Skin::MouseGlyph;
+        for (int j = 0; j < 4; ++j) {
+            auto devices = examples(j);
+            for (const auto* config : {&s, &mixed}) {
+                auto bar = renderBar(devices, 48, *config);
+                assert(bar->GetWidth() > 100 && bar->GetHeight() == 40);
+                auto hover = renderBar(devices, 96, *config, true);
+                assert(hover->GetWidth() > 200 && hover->GetHeight() == 80);
+                for (const auto& device : devices)
+                    assert(renderIcon(device, 16, *config) && renderIcon(device, 32, *config));
+            }
+        }
+    };
+    pass();
+    DWORD gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+          user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (int i = 0; i < 10; i++)
+        pass();
+    assert(gdi == GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) &&
+           user == GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS));
+}
+int main() {
+    settingsTest();
+    barHiddenIdsTest();
+    deviceStylesTest();
+    grammarTest();
+    migrationTest();
+    protocolTest();
+    transferTest();
+    cycleTest();
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    assert(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_WIN95_CLASSES};
+    assert(InitCommonControlsEx(&controls));
+    hoverTest();
+    updaterTest();
+    DWORD handles = 0, after = 0;
+    auto gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    auto user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles));
+    for (int i = 0; i < 10; ++i) {
+        hoverTest();
+        updaterTest();
+    }
+    assert(GetProcessHandleCount(GetCurrentProcess(), &after) && after == handles);
+    assert(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == gdi);
+    assert(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) == user);
+    layoutTest();
+    renderTest();
+    Gdiplus::GdiplusShutdown(token);
+    std::cout << "Passed settings, JSON, migration, HID++, notification, updater, hover, handle and GDI resource checks.\n";
+}
