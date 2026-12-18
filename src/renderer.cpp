@@ -477,11 +477,11 @@ bool previewSheet(const Str& path) {
         Graphics g(&sheet);
         quality(g);
         g.Clear(Color(24, 26, 32));
-        LinearGradientBrush sky(Rect(0, 0, 624, 484), Color(128, 178, 224), Color(162, 198, 228), 12.f);
-        g.FillRectangle(&sky, 0, 0, 624, 484);
+        SolidBrush lightBg(Color(238, 242, 247));
+        g.FillRectangle(&lightBg, 0, 0, 624, 484);
         Font font(L"Microsoft YaHei UI", 12.f, FontStyleBold, UnitPixel);
-        SolidBrush white(0xffffffffu);
-        Pen divider(Color(65, 255, 255, 255));
+        SolidBrush darkInk(Color(31, 41, 55)), lightInk(0xffffffffu);
+        Pen lightDivider(Color(36, 31, 41, 55)), darkDivider(Color(65, 255, 255, 255));
         StringFormat centered;
         centered.SetAlignment(StringAlignmentCenter);
         centered.SetLineAlignment(StringAlignmentCenter);
@@ -498,17 +498,20 @@ bool previewSheet(const Str& path) {
                                 {Skin::MouseGlyph, 8, L"设备图标 · 耳机"}, {Skin::VerticalBattery, 255, skinNames[3]},
                                 {Skin::DigitsOnly, 255, skinNames[4]}};
         for (int offset : {0, 484}) {
-            s.IconTheme = themes[offset ? 1 : 2];
-            g.DrawString(offset ? L"深色任务栏  ·  48 px" : L"浅蓝透明任务栏  ·  48 px", -1, &font,
-                         PointF(12, float(offset + 5)), &white);
+            bool dark = offset != 0;
+            s.IconTheme = themes[dark ? 1 : 2];
+            auto& ink = dark ? lightInk : darkInk;
+            auto& divider = dark ? darkDivider : lightDivider;
+            g.DrawString(dark ? L"深色任务栏  ·  48 px" : L"浅色任务栏  ·  48 px", -1, &font,
+                         PointF(12, float(offset + 5)), &ink);
             for (int j = 0; j < 4; j++)
                 g.DrawString(heads[j], -1, &font, PointF(float(208 + j * 112), float(offset + 31)),
-                             &centered, &white);
+                             &centered, &ink);
             int y = offset + 42;
             for (const auto& row : rows) {
                 s.skin = row.skin;
                 g.DrawLine(&divider, 12, y, 612, y);
-                g.DrawString(row.name, -1, &font, PointF(12, float(y + 23)), &white);
+                g.DrawString(row.name, -1, &font, PointF(12, float(y + 23)), &ink);
                 for (int j = 0; j < 4; j++) {
                     auto d = exampleDevice(j);
                     d.type = row.type;
