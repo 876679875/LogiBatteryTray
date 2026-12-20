@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon.png" alt="LogiBatteryTray" width="88" height="88">
+
 # LogiBatteryTray
 
 **轻量级 Windows 11 任务栏罗技外设电量监控工具**
