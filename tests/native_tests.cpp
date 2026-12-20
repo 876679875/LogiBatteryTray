@@ -13,12 +13,14 @@
 #include <iostream>
 
 void updaterTest() {
-    constexpr Version local{2, 3}, newer{2, 4};
+    constexpr Version local{2, 4}, newer{2, 5};
     assert(currentVersion() == local && productVersion(exePath()) == currentVersion());
-    for (auto text : {L"2.4", L"v2.4.0", L"V2.4.0.0"})
+    assert(formatVersion(local) == L"v2.4" && formatVersion(Version{2, 4, 1, 0}) == L"v2.4.1");
+    assert(currentVersionTag() == L"v2.4");
+    for (auto text : {L"2.5", L"v2.5.0", L"V2.5.0.0"})
         assert(parseVersion(text) == newer);
     assert((parseVersion(L"65535.0.17.65535") == Version{65535, 0, 17, 65535}));
-    assert(parseVersion(L"2.3.0.1") > local && parseVersion(L"2.3.1") > parseVersion(L"2.3.0.65535"));
+    assert(parseVersion(L"2.4.0.1") > local && parseVersion(L"2.4.1") > parseVersion(L"2.4.0.65535"));
     for (auto text : {L"", L"v", L"1", L".1", L"1.", L"1..0", L"1.2.", L"1.2.3.4.", L"1.2.3.4.5",
                       L"vV1.2", L"1.2a", L"1.2-beta", L" 1.2", L"1.2 ", L"+1.2", L"1.-2", L"65536.1",
                       L"0.65536", L"0.1.65536", L"0.1.2.65536", L"1.9999999999999999999999"})
@@ -29,17 +31,21 @@ void updaterTest() {
     assert(sha256Hex(large.data(), large.size()) ==
            L"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 
-    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.4.exe";
-    const std::string valid = R"({"version":"2.4.0.0","tag":"v2.4","file":")" + file +
-        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.4/)" + file +
+    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.5.exe";
+    const std::string valid = R"({"version":"2.5.0.0","tag":"v2.5","file":")" + file +
+        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.5/)" + file +
         R"(","sha256":")" + sha + R"(","notes":"修复\n\u66f4新"})";
     auto change = [&](const std::string& key, const std::string& value) {
         auto copy = valid;
         return copy.replace(copy.find(key), key.size(), value);
     };
     auto release = parseUpdateManifest(valid, local);
-    assert(release && release->version == newer && release->tag == L"v2.4" &&
+    assert(release && release->version == newer && release->tag == L"v2.5" &&
            release->notes == L"修复\n更新" && release->sha256 == Str(64, L'a'));
+    auto endpoints = buildDownloadEndpoints(*release);
+    assert(endpoints.size() == 5 && endpoints[0].first == L"github.com" &&
+           endpoints[1].first == L"edgeone.gh-proxy.org" &&
+           endpoints[1].second == L"/" + release->url);
     assert(parseUpdateManifest(change("github.com/876679875/LogiBatteryTray", "GitHub.COM/876679875/logibatterytray"), local));
     auto noNotes = parseUpdateManifest(valid.substr(0, valid.find(",\"notes\"")) + "}", local);
     assert(noNotes && noNotes->notes.empty());
@@ -48,9 +54,9 @@ void updaterTest() {
     reject("{}");
     reject(valid + "x");
     reject(valid + std::string(256 * 1024, ' '));
-    reject(change("2.4.0.0", "2.x"));
-    reject(change("{", R"({"version":"2.4",)"));
-    reject(change(R"("tag":"v2.4")", R"("tag":null)"));
+    reject(change("2.5.0.0", "2.x"));
+    reject(change("{", R"({"version":"2.5",)"));
+    reject(change(R"("tag":"v2.5")", R"("tag":null)"));
     reject(change(R"("notes":)", R"("notes":5,"other":)"));
     for (auto key : {"version", "tag", "file", "url", "sha256"})
         reject(change(key, "missing"));
@@ -58,8 +64,8 @@ void updaterTest() {
                      "https://example.com", "https://github.com ", "https://github.com\\t"})
         reject(change("https://github.com", bad));
     reject(change("876679875", "other"));
-    reject(change("download/v2.4/", "download/v2.5/"));
-    reject(change(file, "LogiBatteryTray_v2.5.exe"));
+    reject(change("download/v2.5/", "download/v2.6/"));
+    reject(change(file, "LogiBatteryTray_v2.6.exe"));
     reject(change("LogiBatteryTray/releases", "OtherRepo/releases"));
     for (auto bad : {"../", ".%2e/", "%2E%2E/", "a b/", "\\n", "\\u0000", "\\u007f", "\\\\", "?"})
         reject(change("download/", std::string("download/") + bad));

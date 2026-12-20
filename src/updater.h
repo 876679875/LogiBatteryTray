@@ -21,9 +21,12 @@ struct DownloadResult {
 };
 
 std::optional<Version> parseVersion(View text);
+Str formatVersion(Version version);
+Str currentVersionTag();
 std::optional<Version> productVersion(const Str& path);
 Version currentVersion();
 std::optional<UpdateRelease> parseUpdateManifest(std::string_view bytes, Version current);
+std::vector<std::pair<Str, Str>> buildDownloadEndpoints(const UpdateRelease& rel);
 Str sha256Hex(const void* data, size_t size);
 UpdateCheckResult checkForUpdate(HANDLE cancelEvent);
 DownloadResult downloadUpdate(const UpdateRelease& rel, HANDLE cancelEvent);

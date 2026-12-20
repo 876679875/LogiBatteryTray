@@ -46,3 +46,21 @@ jobs:
           }
           $manifest | ConvertTo-Json | Set-Content -LiteralPath build/update.json -Encoding utf8NoBOM
           gh release create "$env:GITHUB_REF_NAME" $exe build/update.json --verify-tag --generate-notes --title "LogiBatteryTray $env:GITHUB_REF_NAME"
+
+          # 将最新 update.json 回写至 main 分支供 jsDelivr 官方 CDN 极速分发，并主动刷新 CDN 缓存
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          Copy-Item -LiteralPath build/update.json -Destination update.json -Force
+          git add update.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore: update update.json for $tag [skip ci]"
+            git push origin main
+          }
+          try {
+            Invoke-WebRequest -Uri "https://purge.jsdelivr.net/gh/876679875/LogiBatteryTray@main/update.json" -TimeoutSec 10 | Out-Null
+          } catch {
+            Write-Warning "jsDelivr cache purge skipped: $($_.Exception.Message)"
+          }

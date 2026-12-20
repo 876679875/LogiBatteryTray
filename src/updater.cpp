@@ -44,6 +44,23 @@ Version currentVersion() {
     return current;
 }
 
+Str formatVersion(Version v) {
+    Str out = L"v" + std::to_wstring(v.major) + L"." + std::to_wstring(v.minor);
+    if (v.build || v.rev)
+        out += L"." + std::to_wstring(v.build);
+    if (v.rev)
+        out += L"." + std::to_wstring(v.rev);
+    return out;
+}
+
+Str currentVersionTag() {
+    static const Str tag = [] {
+        auto v = currentVersion();
+        return v == Version{} ? Str(L"v2.4") : formatVersion(v);
+    }();
+    return tag;
+}
+
 std::optional<Version> parseVersion(View text) {
     if (text.starts_with(L'v') || text.starts_with(L'V'))
         text.remove_prefix(1);
@@ -75,8 +92,17 @@ std::optional<Version> parseVersion(View text) {
 namespace {
 constexpr View repository = L"876679875/LogiBatteryTray";
 const Str releases = L"https://github.com/" + Str(repository) + L"/releases/";
-const Str manifestUrl = releases + L"latest/download/update.json";
 const Str downloadPrefix = releases + L"download/";
+constexpr View officialManifestHost = L"github.com";
+const Str officialManifestPath = L"/" + Str(repository) + L"/releases/latest/download/update.json";
+constexpr View cdnManifestHost = L"cdn.jsdelivr.net";
+const Str cdnManifestPath = L"/gh/" + Str(repository) + L"@main/update.json";
+constexpr std::array<View, 4> downloadMirrorHosts = {
+    L"edgeone.gh-proxy.org",
+    L"cdn.gh-proxy.org",
+    L"hk.gh-proxy.org",
+    L"gh-proxy.com",
+};
 constexpr size_t manifestLimit = 256 * 1024, downloadLimit = 32 * 1024 * 1024;
 
 bool validRelease(const UpdateRelease& rel) {
@@ -160,8 +186,10 @@ class Sha256 {
     }
 };
 
-bool cancelled(HANDLE event) {
-    return event && WaitForSingleObject(event, 0) != WAIT_TIMEOUT;
+bool cancelled(HANDLE event, HANDLE secondary = nullptr) {
+    if (event && WaitForSingleObject(event, 0) != WAIT_TIMEOUT)
+        return true;
+    return secondary && WaitForSingleObject(secondary, 0) != WAIT_TIMEOUT;
 }
 using Internet = Owner<HINTERNET, WinHttpCloseHandle>;
 
@@ -182,50 +210,41 @@ struct RequestState {
             SetEvent(state->done.get());
         }
     }
-    bool wait(HANDLE cancel, DWORD expected) const {
-        HANDLE events[] = {cancel, done.get()};
-        DWORD rc = cancel ? WaitForMultipleObjects(2, events, FALSE, 60000)
-                          : WaitForSingleObject(done.get(), 60000);
-        return rc == (cancel ? WAIT_OBJECT_0 + 1 : WAIT_OBJECT_0) && status == expected;
+    bool wait(HANDLE cancel, HANDLE secondaryCancel, DWORD expected, DWORD timeoutMs) const {
+        HANDLE events[3]{done.get()};
+        DWORD count = 1;
+        if (cancel)
+            events[count++] = cancel;
+        if (secondaryCancel)
+            events[count++] = secondaryCancel;
+        DWORD rc = WaitForMultipleObjects(count, events, FALSE, timeoutMs);
+        return rc == WAIT_OBJECT_0 && status == expected;
     }
 };
 
-// Reuse WinHTTP's proxy and connection pools. Each operation keeps its own
-// reference so a bounded UI shutdown cannot close a worker's active session.
-struct GitHubSession {
-    Internet session, connection;
-    GitHubSession() {
-        auto open = [](DWORD proxy) {
-            return Internet(WinHttpOpen(L"LogiBatteryTray/2.3", proxy, WINHTTP_NO_PROXY_NAME,
-                                        WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
-        };
-        session = open(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
-        if (!session)
-            session = open(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY);
-        if (session && WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 30000))
-            connection = Internet(WinHttpConnect(session.get(), L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
-    }
-};
-std::shared_ptr<GitHubSession> githubSession() {
-    static std::mutex mutex;
-    static std::shared_ptr<GitHubSession> client;
-    std::lock_guard guard(mutex);
-    if (!client || !client->connection)
-        client = std::make_shared<GitHubSession>();
-    return client;
-}
-
+// Create a fresh lightweight WinHTTP session per transfer so system proxy toggles take effect immediately.
 template <class Sink>
-Str fetch(const Str& url, size_t limit, HANDLE cancel, Sink sink) {
-    constexpr auto networkError = L"无法连接 GitHub，请检查网络或代理设置。";
-    if (cancelled(cancel))
+Str fetchEndpoint(View host, View path, size_t limit, HANDLE cancel, HANDLE secondaryCancel,
+                  DWORD connectMs, DWORD recvMs, bool rejectHtml, Sink sink) {
+    constexpr auto networkError = L"无法连接更新服务器，请检查网络或代理设置。";
+    if (cancelled(cancel, secondaryCancel))
         return L"更新已取消。";
-    auto client = githubSession();
-    if (!client->connection)
+    Str userAgent = L"LogiBatteryTray/" + currentVersionTag().substr(1);
+    auto open = [&](DWORD proxy) {
+        return Internet(WinHttpOpen(userAgent.c_str(), proxy, WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
+    };
+    Internet session = open(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
+    if (!session)
+        session = open(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY);
+    if (!session || !WinHttpSetTimeouts(session.get(), int(connectMs), int(connectMs),
+                                        int(recvMs), int(recvMs)))
         return networkError;
-    // Both callers supply a validated github.com URL. Never take a host from the manifest.
-    auto path = url.substr(View(L"https://github.com").size());
-    Internet request(WinHttpOpenRequest(client->connection.get(), L"GET", path.c_str(), nullptr,
+    Str hostStr(host), pathStr(path);
+    Internet connection(WinHttpConnect(session.get(), hostStr.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection)
+        return networkError;
+    Internet request(WinHttpOpenRequest(connection.get(), L"GET", pathStr.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
     auto h = request.get();
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
@@ -240,18 +259,31 @@ Str fetch(const Str& url, size_t limit, HANDLE cancel, Sink sink) {
         WinHttpSetStatusCallback(h, RequestState::callback, flags, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
         return networkError;
     auto pending = state.release();
-    if (!WinHttpSendRequest(h, nullptr, 0, nullptr, 0, 0, context) ||
-        !pending->wait(cancel, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) ||
-        !WinHttpReceiveResponse(h, nullptr) || !pending->wait(cancel, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE))
-        return networkError;
+    const DWORD waitBudget = std::max<DWORD>(recvMs + 4000, 12000);
+    if (!WinHttpSendRequest(h, L"Cache-Control: no-cache\r\n", DWORD(-1), nullptr, 0, 0, context) ||
+        !pending->wait(cancel, secondaryCancel, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, waitBudget) ||
+        !WinHttpReceiveResponse(h, nullptr) ||
+        !pending->wait(cancel, secondaryCancel, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, waitBudget))
+        return cancelled(cancel, secondaryCancel) ? L"更新已取消。" : networkError;
     DWORD code = 0, size = sizeof code;
     if (!WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
                              &code, &size, nullptr) || code != 200)
         return L"无法获取更新文件（HTTP " + std::to_wstring(code) + L"）。";
+    if (rejectHtml) {
+        wchar_t ct[128]{};
+        DWORD ctSize = sizeof ct;
+        if (WinHttpQueryHeaders(h, WINHTTP_QUERY_CONTENT_TYPE, nullptr, ct, &ctSize, nullptr)) {
+            Str ctStr(ct, ctSize / sizeof(wchar_t));
+            CharLowerBuffW(ctStr.data(), DWORD(ctStr.size()));
+            if (ctStr.find(L"text/html") != Str::npos)
+                return L"镜像返回了错误网页而非更新程序。";
+        }
+    }
     for (;;) {
-        if (cancelled(cancel) || !WinHttpReadData(h, pending->buffer, sizeof pending->buffer, nullptr) ||
-            !pending->wait(cancel, WINHTTP_CALLBACK_STATUS_READ_COMPLETE))
-            return L"下载中断，请稍后重试。";
+        if (cancelled(cancel, secondaryCancel) ||
+            !WinHttpReadData(h, pending->buffer, sizeof pending->buffer, nullptr) ||
+            !pending->wait(cancel, secondaryCancel, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, waitBudget))
+            return cancelled(cancel, secondaryCancel) ? L"更新已取消。" : L"下载中断，请稍后重试。";
         DWORD n = pending->bytes;
         if (!n)
             return {};
@@ -269,25 +301,124 @@ std::optional<UpdateRelease> parseUpdateManifest(std::string_view bytes, Version
     return rel && rel->version > current ? std::move(rel) : std::nullopt;
 }
 
+std::vector<std::pair<Str, Str>> buildDownloadEndpoints(const UpdateRelease& rel) {
+    std::vector<std::pair<Str, Str>> endpoints;
+    if (!validRelease(rel))
+        return endpoints;
+    endpoints.emplace_back(Str(officialManifestHost), rel.url.substr(View(L"https://github.com").size()));
+    for (auto mirror : downloadMirrorHosts)
+        endpoints.emplace_back(Str(mirror), L"/" + rel.url);
+    return endpoints;
+}
+
 Str sha256Hex(const void* data, size_t size) {
     Sha256 hash;
     return hash.append(data, size) ? hash.finish() : Str{};
 }
 
 UpdateCheckResult checkForUpdate(HANDLE cancelEvent) {
-    std::string bytes;
-    Str error = fetch(manifestUrl, manifestLimit, cancelEvent, [&](const BYTE* data, DWORD n) {
-        bytes.append(reinterpret_cast<const char*>(data), n);
-        return true;
-    });
-    if (!error.empty())
-        return {UpdateCheckResult::Error, {}, error};
-    auto rel = decodeManifest(bytes);
-    if (!rel || currentVersion() == Version{})
-        return {UpdateCheckResult::Error, {}, L"更新清单无效或无法读取版本信息。"};
-    if (rel->version <= currentVersion())
-        return {UpdateCheckResult::UpToDate, {}, {}};
-    return {UpdateCheckResult::Available, std::move(rel), {}};
+    if (cancelled(cancelEvent))
+        return {UpdateCheckResult::Error, {}, L"更新已取消。"};
+    auto local = currentVersion();
+    if (local == Version{})
+        return {UpdateCheckResult::Error, {}, L"无法读取当前程序版本信息。"};
+
+    // 并发竞速查询官方实时源（github.com）与官方托管 CDN（cdn.jsdelivr.net）：
+    // 任一源发现新版立即返回；若 CDN 先返回“已是最新”，额外给官方源短暂确认窗口后直接返回，不傻等超时。
+    struct ProbeOutcome {
+        bool done = false;
+        UpdateCheckResult result;
+    };
+    std::mutex mutex;
+    Handle wake(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    Handle raceCancel(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!wake || !raceCancel)
+        return {UpdateCheckResult::Error, {}, L"无法初始化更新检查任务。"};
+
+    ProbeOutcome cdnOutcome{}, officialOutcome{};
+    auto runProbe = [&](View host, View path, ProbeOutcome& slot) {
+        std::string bytes;
+        Str error = fetchEndpoint(host, path, manifestLimit, cancelEvent, raceCancel.get(),
+                                  4000, 8000, false, [&](const BYTE* data, DWORD n) {
+                                      bytes.append(reinterpret_cast<const char*>(data), n);
+                                      return true;
+                                  });
+        UpdateCheckResult res;
+        if (!error.empty()) {
+            res = {UpdateCheckResult::Error, {}, std::move(error)};
+        } else if (auto rel = decodeManifest(bytes)) {
+            if (rel->version <= local)
+                res = {UpdateCheckResult::UpToDate, {}, {}};
+            else
+                res = {UpdateCheckResult::Available, std::move(rel), {}};
+        } else {
+            res = {UpdateCheckResult::Error, {}, L"更新清单无效或格式不匹配。"};
+        }
+        {
+            std::lock_guard lock(mutex);
+            slot.result = std::move(res);
+            slot.done = true;
+        }
+        SetEvent(wake.get());
+    };
+
+    std::jthread tCdn([&] { runProbe(cdnManifestHost, cdnManifestPath, cdnOutcome); });
+    std::jthread tOfficial([&] { runProbe(officialManifestHost, officialManifestPath, officialOutcome); });
+
+    UpdateCheckResult finalResult{UpdateCheckResult::Error, {}, L"无法连接更新服务器，请检查网络或代理设置。"};
+    ULONGLONG cdnGraceDeadline = 0;
+    const ULONGLONG hardDeadline = GetTickCount64() + 10000;
+
+    for (;;) {
+        bool finish = false;
+        ULONGLONG now = GetTickCount64();
+        {
+            std::lock_guard lock(mutex);
+            if (officialOutcome.done && officialOutcome.result.status == UpdateCheckResult::Available) {
+                finalResult = officialOutcome.result;
+                finish = true;
+            } else if (cdnOutcome.done && cdnOutcome.result.status == UpdateCheckResult::Available) {
+                finalResult = cdnOutcome.result;
+                finish = true;
+            } else if (officialOutcome.done && officialOutcome.result.status == UpdateCheckResult::UpToDate) {
+                finalResult = officialOutcome.result;
+                finish = true;
+            } else if (cdnOutcome.done && cdnOutcome.result.status == UpdateCheckResult::UpToDate) {
+                if (officialOutcome.done) {
+                    finalResult = cdnOutcome.result;
+                    finish = true;
+                } else {
+                    if (!cdnGraceDeadline)
+                        cdnGraceDeadline = now + 3500;
+                    if (now >= cdnGraceDeadline) {
+                        finalResult = cdnOutcome.result;
+                        finish = true;
+                    }
+                }
+            } else if (cdnOutcome.done && officialOutcome.done) {
+                finalResult = officialOutcome.result.error.empty() ? cdnOutcome.result : officialOutcome.result;
+                finish = true;
+            }
+        }
+        if (finish)
+            break;
+        if (cancelled(cancelEvent)) {
+            finalResult = {UpdateCheckResult::Error, {}, L"更新已取消。"};
+            break;
+        }
+        if (now >= hardDeadline)
+            break;
+        DWORD waitMs = 150;
+        if (cdnGraceDeadline && cdnGraceDeadline > now)
+            waitMs = std::min<DWORD>(waitMs, DWORD(cdnGraceDeadline - now));
+        HANDLE events[2]{wake.get(), cancelEvent};
+        WaitForMultipleObjects(cancelEvent ? 2 : 1, events, FALSE, waitMs);
+    }
+
+    SetEvent(raceCancel.get());
+    tCdn.join();
+    tOfficial.join();
+    return finalResult;
 }
 
 namespace {
@@ -343,35 +474,57 @@ DownloadResult downloadUpdate(const UpdateRelease& rel, HANDLE cancelEvent) {
         return {{}, L"更新文件名、地址或版本无效。", {}};
     if (cancelled(cancelEvent))
         return {{}, L"更新已取消。", {}};
-    PartialFile part(target);
-    if (!part.writer)
-        return {{}, L"无法创建临时文件，请检查程序目录的写入权限或文件占用情况。", {}};
 
-    Sha256 hash;
-    Str error = fetch(rel.url, downloadLimit, cancelEvent, [&](const BYTE* data, DWORD n) {
-        DWORD written = 0;
-        return hash.append(data, n) && WriteFile(part.writer.get(), data, n, &written, nullptr) && written == n;
-    });
-    if (!error.empty())
-        return {{}, error, {}};
-    auto digest = hash.finish();
-    if (_wcsicmp(digest.c_str(), rel.sha256.c_str()))
-        return {{}, L"更新文件 SHA-256 校验失败。", {}};
+    auto endpoints = buildDownloadEndpoints(rel);
+    Str lastError = L"无法下载更新文件，请检查网络或代理设置。";
 
-    auto locked = part.seal();
-    // Recheck bytes under the read lock before interpreting any version resources.
-    if (!locked || fileHash(locked.get(), cancelEvent) != digest || productVersion(part.path) != rel.version)
-        return {{}, L"更新文件校验失败，请检查文件版本和产品名称。", {}};
-    Handle movable(ReOpenFile(locked.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0));
-    locked = {};
-    if (!movable || cancelled(cancelEvent) ||
-        !MoveFileExW(part.path.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
-        return {{}, L"无法保存更新文件，请检查程序目录权限或文件占用情况。", {}};
-    part.identity = {};
-    auto pin = upgrade::reopenChecked(target, movable.get(), GENERIC_READ, FILE_SHARE_READ);
-    if (!pin)
-        return {{}, L"更新文件已变化或无法读取，已停止安装。", {}};
-    return {target, {}, std::move(pin)};
+    for (const auto& [host, path] : endpoints) {
+        if (cancelled(cancelEvent))
+            return {{}, L"更新已取消。", {}};
+
+        PartialFile part(target);
+        if (!part.writer)
+            return {{}, L"无法创建临时文件，请检查程序目录的写入权限或文件占用情况。", {}};
+
+        Sha256 hash;
+        Str error = fetchEndpoint(host, path, downloadLimit, cancelEvent, nullptr, 4000, 12000, true,
+                                  [&](const BYTE* data, DWORD n) {
+                                      DWORD written = 0;
+                                      return hash.append(data, n) &&
+                                             WriteFile(part.writer.get(), data, n, &written, nullptr) &&
+                                             written == n;
+                                  });
+        if (!error.empty()) {
+            lastError = std::move(error);
+            if (cancelled(cancelEvent))
+                return {{}, L"更新已取消。", {}};
+            continue;
+        }
+
+        auto digest = hash.finish();
+        if (_wcsicmp(digest.c_str(), rel.sha256.c_str())) {
+            lastError = L"更新文件 SHA-256 校验失败。";
+            continue;
+        }
+
+        auto locked = part.seal();
+        // Recheck bytes under the read lock before interpreting any version resources.
+        if (!locked || fileHash(locked.get(), cancelEvent) != digest || productVersion(part.path) != rel.version) {
+            lastError = L"更新文件校验失败，请检查文件版本和产品名称。";
+            continue;
+        }
+        Handle movable(ReOpenFile(locked.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0));
+        locked = {};
+        if (!movable || cancelled(cancelEvent) ||
+            !MoveFileExW(part.path.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return {{}, L"无法保存更新文件，请检查程序目录权限或文件占用情况。", {}};
+        part.identity = {};
+        auto pin = upgrade::reopenChecked(target, movable.get(), GENERIC_READ, FILE_SHARE_READ);
+        if (!pin)
+            return {{}, L"更新文件已变化或无法读取，已停止安装。", {}};
+        return {target, {}, std::move(pin)};
+    }
+    return {{}, lastError, {}};
 }
 
 bool launchUpdateAndExit(const Str& newExePath) {

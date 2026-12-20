@@ -335,19 +335,21 @@ class Controller {
             if (result.status != UpdateCheckResult::Error)
                 availableUpdate = std::move(result.release);
             if (job->action == UpdateAction::Manual) {
-                constexpr auto title = L"LogiBatteryTray v2.3 · 检查更新";
+                const Str verTag = currentVersionTag();
+                const Str title = L"LogiBatteryTray " + verTag + L" · 检查更新";
                 constexpr UINT flags = MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST;
                 promptOpen = true;
                 if (result.status == UpdateCheckResult::Error)
                     showWarning(result.error);
-                else if (!availableUpdate)
-                    MessageBoxW(nullptr, L"当前已是最新版本 (v2.3)。", title, MB_OK | flags);
-                else {
+                else if (!availableUpdate) {
+                    const Str upToDateMsg = L"当前已是最新版本 (" + verTag + L")。";
+                    MessageBoxW(nullptr, upToDateMsg.c_str(), title.c_str(), MB_OK | flags);
+                } else {
                     Str prompt = L"发现新版本 " + availableUpdate->tag;
                     if (!availableUpdate->notes.empty())
                         prompt += L"\n\n" + availableUpdate->notes.substr(0, 400);
                     prompt += L"\n\n是否立即下载并安装？";
-                    if (MessageBoxW(nullptr, prompt.c_str(), title, MB_YESNO | flags) == IDYES)
+                    if (MessageBoxW(nullptr, prompt.c_str(), title.c_str(), MB_YESNO | flags) == IDYES)
                         beginUpdate(UpdateAction::Download);
                 }
                 promptOpen = false;
@@ -443,10 +445,11 @@ class Controller {
         for (UINT i = 0; i < 4; i++)
             add(freq, Interval + i, labels[i], s.PollIntervalSeconds == intervals[i]);
         add(root, Startup, L"开机自动启动", !autoStart().empty());
-        add(root, updateJob ? 0u : CheckUpdates, L"检查更新...");
+        add(root, updateJob ? 0u : CheckUpdates,
+            (updateJob && updateJob->action != UpdateAction::Download) ? L"正在检查更新..." : L"检查更新...");
         add(root, AutoUpdates, L"自动检查更新（每 6 小时）", s.AutoCheckUpdates);
         separator(root);
-        add(root, 0, L"LogiBatteryTray v2.3");
+        add(root, 0, L"LogiBatteryTray " + currentVersionTag());
         add(root, Quit, L"退出");
         menuBusy = true;
         UINT id = track(w, root, point);
