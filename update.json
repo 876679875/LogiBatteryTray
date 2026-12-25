@@ -1,8 +1,8 @@
 {
-  "version": "2.4.0.0",
-  "tag": "v2.4",
-  "file": "LogiBatteryTray_v2.4.exe",
-  "url": "https://github.com/876679875/LogiBatteryTray/releases/download/v2.4/LogiBatteryTray_v2.4.exe",
-  "sha256": "8795fbde3d3909a8d46d637d8c92e1fe4a4762cc8e892a7b2a901e3a2d1262da",
-  "notes": "- 在线检查更新改为官方实时源与 jsDelivr CDN 并发竞速，收紧超时并在国内直连环境下实现秒级检查更新，同时保持官方源安全校验不降级。\n- 下载更新新增国内高速镜像自动回退（`edgeone.gh-proxy.org`、`cdn.gh-proxy.org`、`hk.gh-proxy.org`、`gh-proxy.com`），配合双重 SHA-256、产品名与版本号校验确保安全可靠。\n- 修复运行中途开关系统代理时 WinHTTP 静态会话缓存不生效的问题；右键菜单在检查更新期间显示「正在检查更新...」，版本号改为动态读取不再硬编码。"
+  "version": "2.5.0.0",
+  "tag": "v2.5",
+  "file": "LogiBatteryTray_v2.5.exe",
+  "url": "https://github.com/876679875/LogiBatteryTray/releases/download/v2.5/LogiBatteryTray_v2.5.exe",
+  "sha256": "241692628f1ec5735035267bb7a53b8a34a507472f57e6dce3949db4dfd5a065",
+  "notes": "- 修复双屏与多屏场景下，主屏全屏时点击副屏任务栏或在副屏打开开始菜单会导致电量横条误显在主屏全屏画面上的问题；改用主屏任务栏 `Shell_TrayWnd` 的真实 Z 轴遮挡判定，确保与主屏任务栏严格同步出现和消失。\n- 修复顶层窗口 Z 轴重排事件（`EVENT_OBJECT_REORDER`）挂载在桌面窗口上被漏筛的问题，主任务栏被系统压下或抬起时立即触发横条同步。"
 }
