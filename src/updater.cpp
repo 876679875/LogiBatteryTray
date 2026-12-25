@@ -56,7 +56,7 @@ Str formatVersion(Version v) {
 Str currentVersionTag() {
     static const Str tag = [] {
         auto v = currentVersion();
-        return v == Version{} ? Str(L"v2.4") : formatVersion(v);
+        return v == Version{} ? Str(L"v2.5") : formatVersion(v);
     }();
     return tag;
 }

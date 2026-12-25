@@ -95,13 +95,19 @@
 
 ```powershell
 # 输出本机 HID++ 设备探测与耗时日志（公开分享前请留意其中包含的设备接口标识）
-.\build\LogiBatteryTray_v2.3.exe --probe | Out-Host
+.\build\LogiBatteryTray_v2.5.exe --probe | Out-Host
 
 # 导出全套皮肤与状态对比预览图
-Start-Process .\build\LogiBatteryTray_v2.3.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
+Start-Process .\build\LogiBatteryTray_v2.5.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
 ```
 
 ## 更新记录
+
+### v2.5
+- 修复双屏与多屏场景下主屏全屏时点击副屏任务栏或弹层导致电量横条误显的问题，改按主屏任务栏 `Shell_TrayWnd` 真实 Z 轴遮挡关系判定，并修复桌面顶层 `EVENT_OBJECT_REORDER` 事件监听，确保与主屏任务栏严格同步显隐。
+
+### v2.4
+- 在线检查更新升级为官方源与 jsDelivr CDN 并发竞速，下载新增国内高速镜像自动回退与双重 SHA-256 / 版本校验，并支持运行中动态感知系统代理切换。
 
 ### v2.3
 - 启动时自动关闭并清理经验证的旧版 EXE，按需迁移并备份配置；旧文件若被杀毒软件短暂占用则转入后台静默重试，不再弹占用报错打扰。

@@ -8,7 +8,7 @@ class TaskbarBar {
     Str tip;
     Window bar, tooltip;
     using EventHook = Owner<HWINEVENTHOOK, UnhookWinEvent>;
-    EventHook foregroundHook, minimizeHook, visibilityHook, cloakHook, locationHook, trayReorderHook, fgLocationHook;
+    EventHook foregroundHook, minimizeHook, visibilityHook, cloakHook, reorderHook, locationHook, fgLocationHook;
     HWND watchedTray = nullptr, watchedFg = nullptr;
     bool syncQueued = false;
     bool hover = false, drag = false, moved = false, leftDown = false, rightDown = false;

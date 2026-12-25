@@ -13,14 +13,14 @@
 #include <iostream>
 
 void updaterTest() {
-    constexpr Version local{2, 4}, newer{2, 5};
+    constexpr Version local{2, 5}, newer{2, 6};
     assert(currentVersion() == local && productVersion(exePath()) == currentVersion());
-    assert(formatVersion(local) == L"v2.4" && formatVersion(Version{2, 4, 1, 0}) == L"v2.4.1");
-    assert(currentVersionTag() == L"v2.4");
-    for (auto text : {L"2.5", L"v2.5.0", L"V2.5.0.0"})
+    assert(formatVersion(local) == L"v2.5" && formatVersion(Version{2, 5, 1, 0}) == L"v2.5.1");
+    assert(currentVersionTag() == L"v2.5");
+    for (auto text : {L"2.6", L"v2.6.0", L"V2.6.0.0"})
         assert(parseVersion(text) == newer);
     assert((parseVersion(L"65535.0.17.65535") == Version{65535, 0, 17, 65535}));
-    assert(parseVersion(L"2.4.0.1") > local && parseVersion(L"2.4.1") > parseVersion(L"2.4.0.65535"));
+    assert(parseVersion(L"2.5.0.1") > local && parseVersion(L"2.5.1") > parseVersion(L"2.5.0.65535"));
     for (auto text : {L"", L"v", L"1", L".1", L"1.", L"1..0", L"1.2.", L"1.2.3.4.", L"1.2.3.4.5",
                       L"vV1.2", L"1.2a", L"1.2-beta", L" 1.2", L"1.2 ", L"+1.2", L"1.-2", L"65536.1",
                       L"0.65536", L"0.1.65536", L"0.1.2.65536", L"1.9999999999999999999999"})
@@ -31,16 +31,16 @@ void updaterTest() {
     assert(sha256Hex(large.data(), large.size()) ==
            L"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 
-    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.5.exe";
-    const std::string valid = R"({"version":"2.5.0.0","tag":"v2.5","file":")" + file +
-        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.5/)" + file +
+    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.6.exe";
+    const std::string valid = R"({"version":"2.6.0.0","tag":"v2.6","file":")" + file +
+        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.6/)" + file +
         R"(","sha256":")" + sha + R"(","notes":"修复\n\u66f4新"})";
     auto change = [&](const std::string& key, const std::string& value) {
         auto copy = valid;
         return copy.replace(copy.find(key), key.size(), value);
     };
     auto release = parseUpdateManifest(valid, local);
-    assert(release && release->version == newer && release->tag == L"v2.5" &&
+    assert(release && release->version == newer && release->tag == L"v2.6" &&
            release->notes == L"修复\n更新" && release->sha256 == Str(64, L'a'));
     auto endpoints = buildDownloadEndpoints(*release);
     assert(endpoints.size() == 5 && endpoints[0].first == L"github.com" &&
@@ -54,9 +54,9 @@ void updaterTest() {
     reject("{}");
     reject(valid + "x");
     reject(valid + std::string(256 * 1024, ' '));
-    reject(change("2.5.0.0", "2.x"));
-    reject(change("{", R"({"version":"2.5",)"));
-    reject(change(R"("tag":"v2.5")", R"("tag":null)"));
+    reject(change("2.6.0.0", "2.x"));
+    reject(change("{", R"({"version":"2.6",)"));
+    reject(change(R"("tag":"v2.6")", R"("tag":null)"));
     reject(change(R"("notes":)", R"("notes":5,"other":)"));
     for (auto key : {"version", "tag", "file", "url", "sha256"})
         reject(change(key, "missing"));
@@ -64,14 +64,14 @@ void updaterTest() {
                      "https://example.com", "https://github.com ", "https://github.com\\t"})
         reject(change("https://github.com", bad));
     reject(change("876679875", "other"));
-    reject(change("download/v2.5/", "download/v2.6/"));
-    reject(change(file, "LogiBatteryTray_v2.6.exe"));
+    reject(change("download/v2.6/", "download/v2.7/"));
+    reject(change(file, "LogiBatteryTray_v2.7.exe"));
     reject(change("LogiBatteryTray/releases", "OtherRepo/releases"));
     for (auto bad : {"../", ".%2e/", "%2E%2E/", "a b/", "\\n", "\\u0000", "\\u007f", "\\\\", "?"})
         reject(change("download/", std::string("download/") + bad));
     for (auto bad : {"../LogiBatteryTray_v2.exe", "LogiBatteryTray_v..exe", "LogiBatteryTray_v1/2.exe",
                      "LogiBatteryTray_v1\\\\2.exe", "LogiBatteryTray_vC:2.exe", "LogiBatteryTray_v1:2.exe",
-                     "LogiBatteryTray_v.exe", "Other_v2.4.exe", "LogiBatteryTray_v2.exe.bat"}) {
+                     "LogiBatteryTray_v.exe", "Other_v2.6.exe", "LogiBatteryTray_v2.exe.bat"}) {
         auto bytes = change(file, bad);
         bytes.replace(bytes.rfind(file), file.size(), bad);
         reject(bytes);
@@ -666,6 +666,110 @@ void renderTest() {
     assert(gdi == GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) &&
            user == GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS));
 }
+void taskbarSyncTest() {
+    static const bool registered = [] {
+        for (auto cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"START8", L"TestFullscreenApp"}) {
+            WNDCLASSW wc{};
+            wc.hInstance = instance();
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.lpszClassName = cls;
+            if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+                return false;
+        }
+        return true;
+    }();
+    assert(registered);
+
+    MONITORINFO mi{sizeof mi};
+    assert(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi));
+    RECT m = mi.rcMonitor;
+    int mw = m.right - m.left, mh = m.bottom - m.top;
+
+    Window tray(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"Shell_TrayWnd", L"",
+                                WS_POPUP | WS_VISIBLE, m.left, m.bottom - 48, mw, 48,
+                                nullptr, nullptr, instance(), nullptr));
+    Window secondaryTray(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"Shell_SecondaryTrayWnd", L"",
+                                         WS_POPUP | WS_VISIBLE, m.right + 100, m.bottom - 48, 800, 48,
+                                         nullptr, nullptr, instance(), nullptr));
+    assert(tray && secondaryTray);
+
+    Settings s;
+    TaskbarBar bar(nullptr, s);
+    assert(bar);
+    Device dev;
+    dev.id = L"mouse:01";
+    dev.name = L"PRO X";
+    dev.percent = 85;
+    dev.online = true;
+    bar.update({dev}, L"PRO X 85%");
+
+    HWND barWnd = FindWindowW(L"LogiBatteryBar", nullptr);
+    assert(barWnd && IsWindowVisible(barWnd));
+    auto sync = [&] {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        SendMessageW(barWnd, WM_TIMER, 1, 0);
+    };
+    auto orderAbove = [](HWND upper, HWND lower) {
+        for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
+            if (w == upper)
+                return true;
+            if (w == lower)
+                return false;
+        }
+        return false;
+    };
+
+    // 1. Normal desktop: bar is visible and sits above Shell_TrayWnd.
+    sync();
+    assert(IsWindowVisible(barWnd) && orderAbove(barWnd, tray.get()));
+
+    // 2. Non-topmost fullscreen app covers primary monitor; Explorer demotes Shell_TrayWnd.
+    Window app(CreateWindowExW(0, L"TestFullscreenApp", L"Game", WS_POPUP | WS_VISIBLE,
+                               m.left, m.top, mw, mh, nullptr, nullptr, instance(), nullptr));
+    assert(app);
+    SetForegroundWindow(app.get());
+    SetWindowPos(tray.get(), HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    sync();
+    assert(!IsWindowVisible(barWnd));
+
+    // 3. Clicking secondary monitor's taskbar (or opening Start11 on secondary monitor) while
+    //    primary Shell_TrayWnd stays demoted below primary fullscreen app MUST keep bar hidden.
+    SetForegroundWindow(secondaryTray.get());
+    Window startMenu(CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"START8", L"",
+                                     WS_POPUP | WS_VISIBLE, m.right + 120, m.bottom - 548, 360, 500,
+                                     nullptr, nullptr, instance(), nullptr));
+    assert(startMenu);
+    sync();
+    assert(!IsWindowVisible(barWnd));
+
+    // 4. Pressing Win on primary monitor: Explorer raises Shell_TrayWnd above fullscreen app while
+    //    Start11 sits above Shell_TrayWnd -> bar appears between START8 and Shell_TrayWnd.
+    SetWindowPos(tray.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(startMenu.get(), HWND_TOPMOST, m.left + 12, m.bottom - 548, 360, 500, SWP_NOACTIVATE);
+    sync();
+    assert(IsWindowVisible(barWnd) && orderAbove(barWnd, tray.get()) && orderAbove(startMenu.get(), barWnd));
+
+    // 5. Returning to fullscreen: Shell_TrayWnd drops below fullscreen app while START8 is still
+    //    fading out -> bar hides immediately on the same tick as Shell_TrayWnd.
+    SetWindowPos(tray.get(), HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    sync();
+    assert(!IsWindowVisible(barWnd));
+    ShowWindow(startMenu.get(), SW_HIDE);
+
+    // 6. Click-through full-monitor HUD overlay (WS_EX_TRANSPARENT) above visible Shell_TrayWnd
+    //    must NOT hide the battery bar.
+    SetWindowPos(tray.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    Window hud(CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED, L"TestFullscreenApp", L"",
+                               WS_POPUP | WS_VISIBLE, m.left, m.top, mw, mh,
+                               nullptr, nullptr, instance(), nullptr));
+    assert(hud);
+    sync();
+    assert(IsWindowVisible(barWnd) && orderAbove(barWnd, tray.get()));
+}
 void uiTests() {
     // Exclude out-of-process input services and their lazily loaded UI from resource counts.
     ImmDisableIME(GetCurrentThreadId());
@@ -677,6 +781,7 @@ void uiTests() {
     hoverTest();
     updaterTest();
     modelessTest();
+    taskbarSyncTest();
     DWORD handles = 0, after = 0;
     auto gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     auto user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
@@ -684,6 +789,7 @@ void uiTests() {
     for (int i = 0; i < 10; ++i) {
         hoverTest();
         modelessTest();
+        taskbarSyncTest();
         updaterTest();
     }
     assert(GetProcessHandleCount(GetCurrentProcess(), &after));

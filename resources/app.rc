@@ -6,8 +6,8 @@ LANGUAGE LANG_NEUTRAL,SUBLANG_NEUTRAL
 IDI_APP ICON "assets\\app.ico"
 1 RT_MANIFEST "resources\\app.manifest"
 1 VERSIONINFO
-FILEVERSION 2,4,0,0
-PRODUCTVERSION 2,4,0,0
+FILEVERSION 2,5,0,0
+PRODUCTVERSION 2,5,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "FileDescription", "LogiBatteryTray\0"
-   VALUE "FileVersion", "2.4.0.0\0"
+   VALUE "FileVersion", "2.5.0.0\0"
    VALUE "InternalName", "LogiBatteryTray\0"
-   VALUE "OriginalFilename", "LogiBatteryTray_v2.4.exe\0"
+   VALUE "OriginalFilename", "LogiBatteryTray_v2.5.exe\0"
    VALUE "ProductName", "LogiBatteryTray\0"
-   VALUE "ProductVersion", "2.4\0"
+   VALUE "ProductVersion", "2.5\0"
   END
  END
  BLOCK "VarFileInfo"
@@ -40,7 +40,7 @@ END
 IDD_APPEARANCE DIALOGEX 0,0,424,356
 STYLE DLGSTYLE
 EXSTYLE WS_EX_APPWINDOW
-CAPTION "外观与颜色设置  ·  LogiBatteryTray v2.4"
+CAPTION "外观与颜色设置  ·  LogiBatteryTray v2.5"
 FONT 9,"Microsoft YaHei UI"
 BEGIN
  CONTROL "任务栏实时预览",IDC_CARD_PREVIEW,CARD,10,8,404,75
@@ -94,7 +94,7 @@ END
 IDD_DEVICES DIALOGEX 0,0,424,336
 STYLE DLGSTYLE
 EXSTYLE WS_EX_APPWINDOW
-CAPTION "设备管理与独立样式  ·  LogiBatteryTray v2.4"
+CAPTION "设备管理与独立样式  ·  LogiBatteryTray v2.5"
 FONT 9,"Microsoft YaHei UI"
 BEGIN
  CONTROL "已发现的设备",IDC_CARD_LAYOUT,CARD,10,8,404,115

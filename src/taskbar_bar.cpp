@@ -47,24 +47,24 @@ bool isShellUiProcess(HWND w) {
 bool isOverflowFlyout(HWND w) {
     return hasWindowClass(w, {L"NotifyIconOverflowWindow", L"TopLevelWindowForOverflowXamlIsland"});
 }
-bool isTaskbarWindow(HWND w, HWND tray) {
-    return w == tray || hasWindowClass(w, {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"});
-}
-bool isShellFlyout(HWND w) {
-    return w && (isOverflowFlyout(w) || isStartMenuClass(w) ||
-                 hasWindowClass(w, {L"XamlExplorerHostIslandWindow"}) || isShellUiProcess(w));
-}
 bool isAboveTray(HWND tray, HWND bar) {
-    int guard = 512;
-    for (HWND w = GetWindow(tray, GW_HWNDPREV); w && guard--; w = GetWindow(w, GW_HWNDPREV))
+    if (!tray || !bar || tray == bar)
+        return false;
+    int guard = 16384;
+    for (HWND w = GetTopWindow(nullptr); w && guard--; w = GetWindow(w, GW_HWNDNEXT)) {
         if (w == bar)
             return true;
+        if (w == tray)
+            return false;
+    }
     return false;
 }
 void raiseAboveTray(HWND win, HWND tray) {
     constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     HWND above = GetWindow(tray, GW_HWNDPREV);
-    if (above && above != win && (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+    if (above == win)
+        return;
+    if (above && (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
         // A higher shell band can make SetWindowPos succeed without moving us above the tray.
         if (SetWindowPos(win, above, 0, 0, 0, 0, flags) && isAboveTray(tray, win))
             return;
@@ -84,85 +84,38 @@ bool getWindowVisualRect(HWND w, RECT& r) {
         return true;
     return GetWindowRect(w, &r) && r.right > r.left && r.bottom > r.top;
 }
-bool coversMonitor(const RECT& r, const RECT& m) {
-    return r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2;
+bool coversRect(const RECT& r, const RECT& target) {
+    return r.left <= target.left + 2 && r.top <= target.top + 2 &&
+           r.right >= target.right - 2 && r.bottom >= target.bottom - 2;
 }
-bool isFullscreenWindow(HWND w, HWND tray, HWND bar, RECT m) {
-    if (!w || w == tray || w == bar || !IsWindowVisible(w) || IsIconic(w))
-        return false;
-    LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-    if (ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW))
-        return false;
-    DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked)
-        return false;
-    if (isShellClass(w))
-        return false;
-    RECT r{};
-    return getWindowVisualRect(w, r) && coversMonitor(r, m);
-}
-bool fullscreen(HWND tray, HWND bar, HMONITOR mon, RECT m) {
-    HWND fg = GetForegroundWindow();
-    if (isTaskbarWindow(fg, tray))
-        return false;
-
-    // If the active foreground window on THIS monitor is an ordinary non-fullscreen app
-    // (and not a dialog owned by a fullscreen window on this monitor), the taskbar is visible.
-    HWND activeFullscreen = nullptr;
-    const bool visibleFg = fg && fg != bar && IsWindowVisible(fg) && !IsIconic(fg);
-    if (visibleFg && !isShellClass(fg) && MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == mon) {
-        if (isFullscreenWindow(fg, tray, bar, m))
-            activeFullscreen = fg;
-        else {
-            HWND root = GetAncestor(fg, GA_ROOTOWNER);
-            if (root && root != fg && isFullscreenWindow(root, tray, bar, m))
-                activeFullscreen = root;
-            else if (!(GetWindowLongPtrW(fg, GWL_EXSTYLE) &
-                       (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)))
-                return false;
-        }
-    }
-    if (activeFullscreen && !isAboveTray(activeFullscreen, tray))
-        return true;
-    // Ordinary windowed apps return above without opening their process on every tick.
-    if (visibleFg && isShellFlyout(fg))
-        return false;
-
-    // Walk top-level windows top-to-bottom for multi-monitor fullscreen apps (e.g., PPT/game on this
-    // monitor while another monitor has focus), ignoring non-activating/tool overlays and wallpaper hosts.
-    int guard = 1024;
+// Mirror Shell_TrayWnd's actual Z-order occlusion on its own monitor:
+// Explorer hides the primary taskbar behind fullscreen apps (both topmost and non-topmost) by
+// placing Shell_TrayWnd below them in ZBID_DESKTOP, and reveals it (e.g. on Win key or windowed
+// focus) by raising Shell_TrayWnd above them. Scanning only windows above `tray` keeps the bar
+// strictly in sync with the primary taskbar even when secondary taskbars or apps are clicked.
+bool taskbarOccluded(HWND tray, HWND bar, RECT monitorRect, RECT trayRect) {
+    const bool trayTopmost = (GetWindowLongPtrW(tray, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    int guard = 16384;
     for (HWND w = GetTopWindow(nullptr); w && guard--; w = GetWindow(w, GW_HWNDNEXT)) {
-        if (w == tray || w == bar || !IsWindowVisible(w) || IsIconic(w))
+        if (w == tray)
+            return false;
+        if (w == bar || !IsWindowVisible(w) || IsIconic(w))
             continue;
-        if (w == activeFullscreen)
-            return true;
+        if (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT)
+            continue;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked)
             continue;
         RECT r{};
         if (!getWindowVisualRect(w, r))
             continue;
-        if (r.right - r.left < 200 || r.bottom - r.top < 200 || !MonitorFromRect(&r, MONITOR_DEFAULTTONULL))
+        if (!coversRect(r, monitorRect) && !(!trayTopmost && coversRect(r, trayRect)))
             continue;
-        // Start11 can stay non-activating above the fullscreen app. Check Start/Search
-        // on either monitor before discarding shell classes or tool windows.
-        if (isStartMenuClass(w) || hasWindowClass(w, {L"XamlExplorerHostIslandWindow"}) ||
-            (w != fg && isShellUiProcess(w)))
-            return false;
-        if (activeFullscreen || isShellClass(w))
+        if (isShellClass(w) || isShellUiProcess(w))
             continue;
-        LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-        if (ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW))
-            continue;
-        if (coversMonitor(r, m))
-            return true;
-        if (!(ex & WS_EX_TOPMOST) && MonitorFromWindow(w, MONITOR_DEFAULTTONULL) == mon) {
-            HWND root = GetAncestor(w, GA_ROOTOWNER);
-            if (!root || root == w || !isFullscreenWindow(root, tray, bar, m))
-                return false;
-        }
+        return true;
     }
-    return activeFullscreen != nullptr;
+    return false;
 }
 struct DockRange {
     LONG left, right, base;
@@ -214,6 +167,7 @@ TaskbarBar::TaskbarBar(HWND owner, Settings& s) : parent(owner), settings(s) {
     minimizeHook = watch(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
     visibilityHook = watch(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
     cloakHook = watch(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
+    reorderHook = watch(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER);
     SetTimer(bar.get(), 1, 100, nullptr);
 }
 TaskbarBar::~TaskbarBar() {
@@ -231,12 +185,17 @@ void CALLBACK TaskbarBar::onWinEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG ob
     auto self = eventTarget;
     if (!self || self->syncQueued || !self->settings.ShowTaskbarBar)
         return;
-    if (event >= EVENT_OBJECT_CREATE && (!w || object != OBJID_WINDOW || child != CHILDID_SELF))
-        return;
-    if (event == EVENT_OBJECT_LOCATIONCHANGE && w != self->watchedTray && w != self->watchedFg)
-        return;
-    if (event == EVENT_OBJECT_REORDER && w != self->watchedTray)
-        return;
+    // Top-level Z-order changes (including Explorer promoting/demoting Shell_TrayWnd) report
+    // EVENT_OBJECT_REORDER on GetDesktopWindow() with OBJID_CLIENT rather than OBJID_WINDOW.
+    if (event == EVENT_OBJECT_REORDER) {
+        if (w && w != GetDesktopWindow() && w != self->watchedTray)
+            return;
+    } else if (event >= EVENT_OBJECT_CREATE) {
+        if (!w || object != OBJID_WINDOW || child != CHILDID_SELF)
+            return;
+        if (event == EVENT_OBJECT_LOCATIONCHANGE && w != self->watchedTray && w != self->watchedFg)
+            return;
+    }
     self->syncQueued = PostMessageW(self->bar.get(), WM_DOCK_SYNC, 0, 0) != FALSE;
 }
 void TaskbarBar::update(Devices devices, Str text) {
@@ -287,15 +246,13 @@ void TaskbarBar::dock(bool force) {
     HWND win = bar.get(), tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (tray != watchedTray) {
         locationHook = EventHook{};
-        trayReorderHook = EventHook{};
         watchedTray = nullptr;
         if (tray) {
             DWORD trayPid = 0;
             DWORD thread = GetWindowThreadProcessId(tray, &trayPid);
             if (thread && trayPid) {
                 locationHook = watch(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, trayPid, thread);
-                trayReorderHook = watch(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, trayPid, thread);
-                if (locationHook || trayReorderHook)
+                if (locationHook)
                     watchedTray = tray;
             }
         }
@@ -322,8 +279,10 @@ void TaskbarBar::dock(bool force) {
     HMONITOR mon = tray ? MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST) : nullptr;
     if (!settings.ShowTaskbarBar || !tray || !IsWindowVisible(tray) || !GetWindowRect(tray, &r) ||
         !mon || !GetMonitorInfoW(mon, &mi) ||
-        r.top >= mi.rcMonitor.bottom - 6 || r.bottom <= mi.rcMonitor.top + 6 || r.bottom <= r.top ||
-        fullscreen(tray, win, mon, mi.rcMonitor)) {
+        r.top >= mi.rcMonitor.bottom - 6 || r.bottom <= mi.rcMonitor.top + 6 ||
+        r.left >= mi.rcMonitor.right - 6 || r.right <= mi.rcMonitor.left + 6 ||
+        r.bottom <= r.top || r.right <= r.left ||
+        taskbarOccluded(tray, win, mi.rcMonitor, r)) {
         if (IsWindowVisible(win)) {
             ShowWindow(win, SW_HIDE);
             hover = false;
@@ -354,7 +313,7 @@ void TaskbarBar::dock(bool force) {
         cur.right - x != width || cur.bottom - y != bh) {
         // Preserve the menu's position when showing or following a moving taskbar.
         SetWindowPos(win, nullptr, x, y, width, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (!isAboveTray(tray, win))
+        if (showing || !isAboveTray(tray, win))
             raiseAboveTray(win, tray);
     } else if (!isAboveTray(tray, win)) {
         GUITHREADINFO info{};
