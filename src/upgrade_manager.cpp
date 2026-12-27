@@ -88,7 +88,7 @@ bool deletePinned(const Str& path, Handle& pinnedHandle, int attempts, DWORD del
 }
 
 namespace {
-struct Cleanup {
+struct CleanupState {
     using Clock = std::chrono::steady_clock;
     struct Item {
         Str path;
@@ -97,11 +97,14 @@ struct Cleanup {
     };
     std::mutex mutex;
     std::condition_variable_any wake;
-    std::vector<Item> items;
-    std::jthread worker;
+    std::vector<Item> items, batch;
 
     bool contains(const Str& path) {
         std::lock_guard lock(mutex);
+        // Only the worker accesses the pins in the active batch.
+        for (const auto& item : batch)
+            if (equal(item.path, path))
+                return true;
         return std::any_of(items.begin(), items.end(), [&](const Item& item) {
             return equal(item.path, path) && reopenChecked(path, item.pin.get(), FILE_READ_ATTRIBUTES);
         });
@@ -112,27 +115,48 @@ struct Cleanup {
             wake.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
             if (stop.stop_requested())
                 break;
-            std::erase_if(items, [](Item& item) {
-                return Clock::now() >= item.deadline || deletePinned(item.path, item.pin, 1, 0);
-            });
+            batch.swap(items);
+            lock.unlock();
+            for (auto& item : batch) {
+                if (stop.stop_requested())
+                    break;
+                if (Clock::now() < item.deadline)
+                    deletePinned(item.path, item.pin, 1, 0);
+            }
+            lock.lock();
+            for (auto& item : batch)
+                if (item.pin && Clock::now() < item.deadline)
+                    items.push_back(std::move(item));
+            batch.clear();
         }
     }
 };
-Cleanup cleanup;
+std::shared_ptr<CleanupState> cleanup;
+std::jthread worker;
 } // namespace
 
 void deferDelete(Str path, Handle pin) {
-    std::lock_guard lock(cleanup.mutex);
-    if (!cleanup.worker.joinable())
-        cleanup.worker = std::jthread([](std::stop_token stop) { cleanup.run(stop); });
-    cleanup.items.push_back({std::move(path), std::move(pin), Cleanup::Clock::now() + std::chrono::seconds(30)});
-    cleanup.wake.notify_one();
+    if (!cleanup) {
+        cleanup = std::make_shared<CleanupState>();
+        worker = std::jthread([state = cleanup](std::stop_token stop) { state->run(stop); });
+    }
+    std::lock_guard lock(cleanup->mutex);
+    cleanup->items.push_back({std::move(path), std::move(pin),
+                              CleanupState::Clock::now() + std::chrono::seconds(30)});
+    cleanup->wake.notify_one();
 }
 
 // Startup and shutdown are serialized on the main thread. Stop before releasing the instance mutex.
 void stopCleanup() {
-    cleanup.worker = {};
-    cleanup.items.clear();
+    if (!worker.joinable())
+        return;
+    worker.request_stop();
+    CancelSynchronousIo(worker.native_handle());
+    if (WaitForSingleObject(worker.native_handle(), 2000) == WAIT_OBJECT_0)
+        worker.join();
+    else
+        worker.detach();
+    cleanup.reset();
 }
 
 bool older(const Str& path) {
@@ -290,7 +314,7 @@ bool removeLegacy(Legacy& old) {
         return false;
     }
     // An online update can already have queued this same executable before discovery.
-    if (upgrade::cleanup.contains(old.path))
+    if (upgrade::cleanup && upgrade::cleanup->contains(old.path))
         return false;
     if (upgrade::deletePinned(old.path, old.file, 20, 150))
         return true;
@@ -326,10 +350,17 @@ bool SingleInstance::acquire() {
     }
     Handle original;
     if (!source.empty()) {
-        original = openFile(source, FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        auto readable = openFile(source, GENERIC_READ, share);
+        // Keep only an identity pin while the old process saves its settings on exit.
+        if (readable)
+            original = reopenChecked(source, readable.get(), FILE_READ_ATTRIBUTES, share);
         if (!original) {
             warn(L"无法安全读取旧设置：\n" + source);
+            return false;
+        }
+        if (existsOrUnknown(target + L".bak")) {
+            warn(L"目标备份已存在或无法访问，已保留旧版：\n" + target + L".bak");
             return false;
         }
     }
@@ -359,7 +390,7 @@ bool SingleInstance::acquire() {
     Handle settings;
     SettingsMigration migration;
     if (original) {
-        settings = reopenChecked(source, original.get(), GENERIC_READ | DELETE, FILE_SHARE_READ);
+        settings = reopenChecked(source, original.get(), GENERIC_READ);
         if (!settings || !migration.copy(settings.get(), target)) {
             warn(L"旧设置已变化、格式不兼容或无法复制和备份，已保留旧文件：\n" + source +
                  L"\n目标位置：\n" + target);
@@ -380,8 +411,11 @@ bool SingleInstance::acquire() {
         WIN32_FIND_DATAW item{};
         Owner<HANDLE, FindClose> any(
             FindFirstFileW((sourceDir + L"LogiBatteryTray*.exe").c_str(), &item));
-        if (!any && GetLastError() == ERROR_FILE_NOT_FOUND && !deleteByHandle(settings.get()))
-            warn(L"无法删除旧设置，已保留：\n" + source);
+        if (!any && GetLastError() == ERROR_FILE_NOT_FOUND) {
+            auto del = reopenChecked(source, settings.get(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ);
+            if (!del || !deleteByHandle(del.get()))
+                warn(L"无法删除旧设置，已保留：\n" + source);
+        }
     }
     return true;
 }

@@ -24,7 +24,7 @@ struct Dialog {
     HWND notifyOwner, w{};
     Settings& s;
     Dialog(HWND owner, Settings& settings) : notifyOwner(owner), s(settings) {}
-    bool syncing = true;
+    bool syncing = true, pickingColor = false;
     COLORREF custom[16]{};
     ui::DialogUi view;
     bool automatic(int i) const {
@@ -120,9 +120,21 @@ struct Dialog {
             if (id >= IDC_PRESET && id < IDC_PRESET + 6)
                 s.preset(id - IDC_PRESET);
             else if (id >= IDC_COLOR && id < IDC_COLOR + 5) {
-                auto& v = s.*colors[id - IDC_COLOR];
-                if (!chooseColor(w, v, swatch(id - IDC_COLOR), custom))
+                if (pickingColor)
                     return;
+                HWND owner = w;
+                Str picked;
+                COLORREF palette[16];
+                std::copy_n(custom, 16, palette);
+                pickingColor = true;
+                bool ok = chooseColor(owner, picked, swatch(id - IDC_COLOR), palette);
+                if (!IsWindow(owner) || GetWindowLongPtrW(owner, DWLP_USER) != LONG_PTR(this))
+                    return;
+                pickingColor = false;
+                std::copy_n(palette, 16, custom);
+                if (!ok)
+                    return;
+                s.*colors[id - IDC_COLOR] = std::move(picked);
                 if (id == IDC_COLOR)
                     s.AutoAdaptNormalColor = false;
                 if (id == IDC_COLOR + 1)

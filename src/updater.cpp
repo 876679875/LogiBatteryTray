@@ -56,7 +56,7 @@ Str formatVersion(Version v) {
 Str currentVersionTag() {
     static const Str tag = [] {
         auto v = currentVersion();
-        return v == Version{} ? Str(L"v2.5") : formatVersion(v);
+        return v == Version{} ? Str(L"v2.6") : formatVersion(v);
     }();
     return tag;
 }
@@ -225,8 +225,9 @@ struct RequestState {
 // Create a fresh lightweight WinHTTP session per transfer so system proxy toggles take effect immediately.
 template <class Sink>
 Str fetchEndpoint(View host, View path, size_t limit, HANDLE cancel, HANDLE secondaryCancel,
-                  DWORD connectMs, DWORD recvMs, bool rejectHtml, Sink sink) {
+                  DWORD connectMs, DWORD recvMs, DWORD totalMs, bool rejectHtml, Sink sink) {
     constexpr auto networkError = L"无法连接更新服务器，请检查网络或代理设置。";
+    const auto deadline = GetTickCount64() + totalMs;
     if (cancelled(cancel, secondaryCancel))
         return L"更新已取消。";
     Str userAgent = L"LogiBatteryTray/" + currentVersionTag().substr(1);
@@ -259,11 +260,14 @@ Str fetchEndpoint(View host, View path, size_t limit, HANDLE cancel, HANDLE seco
         WinHttpSetStatusCallback(h, RequestState::callback, flags, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
         return networkError;
     auto pending = state.release();
-    const DWORD waitBudget = std::max<DWORD>(recvMs + 4000, 12000);
+    auto wait = [&](DWORD expected) {
+        auto now = GetTickCount64();
+        return now < deadline && pending->wait(cancel, secondaryCancel, expected, DWORD(deadline - now)) &&
+               GetTickCount64() < deadline;
+    };
     if (!WinHttpSendRequest(h, L"Cache-Control: no-cache\r\n", DWORD(-1), nullptr, 0, 0, context) ||
-        !pending->wait(cancel, secondaryCancel, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, waitBudget) ||
-        !WinHttpReceiveResponse(h, nullptr) ||
-        !pending->wait(cancel, secondaryCancel, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, waitBudget))
+        !wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) ||
+        !WinHttpReceiveResponse(h, nullptr) || !wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE))
         return cancelled(cancel, secondaryCancel) ? L"更新已取消。" : networkError;
     DWORD code = 0, size = sizeof code;
     if (!WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
@@ -280,9 +284,9 @@ Str fetchEndpoint(View host, View path, size_t limit, HANDLE cancel, HANDLE seco
         }
     }
     for (;;) {
-        if (cancelled(cancel, secondaryCancel) ||
+        if (cancelled(cancel, secondaryCancel) || GetTickCount64() >= deadline ||
             !WinHttpReadData(h, pending->buffer, sizeof pending->buffer, nullptr) ||
-            !pending->wait(cancel, secondaryCancel, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, waitBudget))
+            !wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE))
             return cancelled(cancel, secondaryCancel) ? L"更新已取消。" : L"下载中断，请稍后重试。";
         DWORD n = pending->bytes;
         if (!n)
@@ -316,6 +320,22 @@ Str sha256Hex(const void* data, size_t size) {
     return hash.append(data, size) ? hash.finish() : Str{};
 }
 
+std::optional<UpdateCheckResult> update_detail::ManifestRace::decide(ULONGLONG now) {
+    if (official && official->status == UpdateCheckResult::Available)
+        return official;
+    if (cdn && cdn->status == UpdateCheckResult::Available)
+        return cdn;
+    if (official && official->status == UpdateCheckResult::UpToDate)
+        return official;
+    if (cdn && cdn->status == UpdateCheckResult::UpToDate) {
+        deadline = std::min(deadline, now + 3500);
+        if (official || now >= deadline)
+            return cdn;
+    } else if (cdn && official)
+        return official->error.empty() ? cdn : official;
+    return {};
+}
+
 UpdateCheckResult checkForUpdate(HANDLE cancelEvent) {
     if (cancelled(cancelEvent))
         return {UpdateCheckResult::Error, {}, L"更新已取消。"};
@@ -325,21 +345,17 @@ UpdateCheckResult checkForUpdate(HANDLE cancelEvent) {
 
     // 并发竞速查询官方实时源（github.com）与官方托管 CDN（cdn.jsdelivr.net）：
     // 任一源发现新版立即返回；若 CDN 先返回“已是最新”，额外给官方源短暂确认窗口后直接返回，不傻等超时。
-    struct ProbeOutcome {
-        bool done = false;
-        UpdateCheckResult result;
-    };
     std::mutex mutex;
     Handle wake(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     Handle raceCancel(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!wake || !raceCancel)
         return {UpdateCheckResult::Error, {}, L"无法初始化更新检查任务。"};
 
-    ProbeOutcome cdnOutcome{}, officialOutcome{};
-    auto runProbe = [&](View host, View path, ProbeOutcome& slot) {
+    update_detail::ManifestRace race{GetTickCount64() + 10000, {}, {}};
+    auto runProbe = [&](View host, View path, std::optional<UpdateCheckResult>& slot) {
         std::string bytes;
         Str error = fetchEndpoint(host, path, manifestLimit, cancelEvent, raceCancel.get(),
-                                  4000, 8000, false, [&](const BYTE* data, DWORD n) {
+                                  4000, 8000, 10000, false, [&](const BYTE* data, DWORD n) {
                                       bytes.append(reinterpret_cast<const char*>(data), n);
                                       return true;
                                   });
@@ -356,61 +372,31 @@ UpdateCheckResult checkForUpdate(HANDLE cancelEvent) {
         }
         {
             std::lock_guard lock(mutex);
-            slot.result = std::move(res);
-            slot.done = true;
+            slot = std::move(res);
         }
         SetEvent(wake.get());
     };
 
-    std::jthread tCdn([&] { runProbe(cdnManifestHost, cdnManifestPath, cdnOutcome); });
-    std::jthread tOfficial([&] { runProbe(officialManifestHost, officialManifestPath, officialOutcome); });
+    std::jthread tCdn([&] { runProbe(cdnManifestHost, cdnManifestPath, race.cdn); });
+    std::jthread tOfficial([&] { runProbe(officialManifestHost, officialManifestPath, race.official); });
 
     UpdateCheckResult finalResult{UpdateCheckResult::Error, {}, L"无法连接更新服务器，请检查网络或代理设置。"};
-    ULONGLONG cdnGraceDeadline = 0;
-    const ULONGLONG hardDeadline = GetTickCount64() + 10000;
-
     for (;;) {
-        bool finish = false;
         ULONGLONG now = GetTickCount64();
         {
             std::lock_guard lock(mutex);
-            if (officialOutcome.done && officialOutcome.result.status == UpdateCheckResult::Available) {
-                finalResult = officialOutcome.result;
-                finish = true;
-            } else if (cdnOutcome.done && cdnOutcome.result.status == UpdateCheckResult::Available) {
-                finalResult = cdnOutcome.result;
-                finish = true;
-            } else if (officialOutcome.done && officialOutcome.result.status == UpdateCheckResult::UpToDate) {
-                finalResult = officialOutcome.result;
-                finish = true;
-            } else if (cdnOutcome.done && cdnOutcome.result.status == UpdateCheckResult::UpToDate) {
-                if (officialOutcome.done) {
-                    finalResult = cdnOutcome.result;
-                    finish = true;
-                } else {
-                    if (!cdnGraceDeadline)
-                        cdnGraceDeadline = now + 3500;
-                    if (now >= cdnGraceDeadline) {
-                        finalResult = cdnOutcome.result;
-                        finish = true;
-                    }
-                }
-            } else if (cdnOutcome.done && officialOutcome.done) {
-                finalResult = officialOutcome.result.error.empty() ? cdnOutcome.result : officialOutcome.result;
-                finish = true;
+            if (auto result = race.decide(now)) {
+                finalResult = std::move(*result);
+                break;
             }
         }
-        if (finish)
-            break;
         if (cancelled(cancelEvent)) {
             finalResult = {UpdateCheckResult::Error, {}, L"更新已取消。"};
             break;
         }
-        if (now >= hardDeadline)
+        if (now >= race.deadline)
             break;
-        DWORD waitMs = 150;
-        if (cdnGraceDeadline && cdnGraceDeadline > now)
-            waitMs = std::min<DWORD>(waitMs, DWORD(cdnGraceDeadline - now));
+        DWORD waitMs = std::min<DWORD>(150, DWORD(race.deadline - now));
         HANDLE events[2]{wake.get(), cancelEvent};
         WaitForMultipleObjects(cancelEvent ? 2 : 1, events, FALSE, waitMs);
     }
@@ -421,15 +407,47 @@ UpdateCheckResult checkForUpdate(HANDLE cancelEvent) {
     return finalResult;
 }
 
+Handle update_detail::createPartial(const Str& target, Str& path) {
+    static std::atomic_uint sequence{};
+    path = target + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+           std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(sequence++) + L".part";
+    return Handle(CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr));
+}
+
+void update_detail::cleanPartials(const Str& dir) {
+    WIN32_FIND_DATAW entry{};
+    Owner<HANDLE, FindClose> find(FindFirstFileW((dir + L"LogiBatteryTray_v*.exe*.part").c_str(), &entry));
+    if (!find)
+        return;
+    do {
+        // Only our old fixed name or a numeric download suffix is eligible.
+        View name(entry.cFileName);
+        constexpr View prefix = L"LogiBatteryTray_", extension = L".exe";
+        if (!name.starts_with(L"LogiBatteryTray_v") || !name.ends_with(L".part"))
+            continue;
+        name.remove_suffix(View(L".part").size());
+        auto end = name.find(extension);
+        if (end == View::npos || !parseVersion(name.substr(prefix.size(), end - prefix.size())))
+            continue;
+        auto suffix = name.substr(end + extension.size());
+        if (!suffix.empty() && (!suffix.starts_with(L'.') ||
+                                suffix.find_first_not_of(L".0123456789") != View::npos ||
+                                std::count(suffix.begin(), suffix.end(), L'.') != 3 ||
+                                suffix.ends_with(L'.') || suffix.find(L"..") != View::npos))
+            continue;
+        auto file = upgrade::openFile(dir + entry.cFileName, DELETE | FILE_READ_ATTRIBUTES, 0);
+        if (file)
+            deleteByHandle(file.get());
+    } while (FindNextFileW(find.get(), &entry));
+}
+
 namespace {
 // Keep the original file identity across the transition from writing to a read-only pin.
 struct PartialFile {
     Str path;
     Handle writer, identity;
-    explicit PartialFile(const Str& target)
-        : path(target + L".part"),
-          writer(CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    explicit PartialFile(const Str& target) : writer(update_detail::createPartial(target, path)) {}
     ~PartialFile() {
         if (writer)
             deleteByHandle(writer.get());
@@ -442,7 +460,7 @@ struct PartialFile {
     Handle seal() {
         if (!FlushFileBuffers(writer.get()))
             return {};
-        identity = Handle(ReOpenFile(writer.get(), FILE_READ_ATTRIBUTES,
+        identity = Handle(ReOpenFile(writer.get(), GENERIC_READ,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0));
         if (!identity)
             return {};
@@ -475,6 +493,7 @@ DownloadResult downloadUpdate(const UpdateRelease& rel, HANDLE cancelEvent) {
     if (cancelled(cancelEvent))
         return {{}, L"更新已取消。", {}};
 
+    update_detail::cleanPartials(folder(target));
     auto endpoints = buildDownloadEndpoints(rel);
     Str lastError = L"无法下载更新文件，请检查网络或代理设置。";
 
@@ -487,7 +506,7 @@ DownloadResult downloadUpdate(const UpdateRelease& rel, HANDLE cancelEvent) {
             return {{}, L"无法创建临时文件，请检查程序目录的写入权限或文件占用情况。", {}};
 
         Sha256 hash;
-        Str error = fetchEndpoint(host, path, downloadLimit, cancelEvent, nullptr, 4000, 12000, true,
+        Str error = fetchEndpoint(host, path, downloadLimit, cancelEvent, nullptr, 4000, 12000, 45000, true,
                                   [&](const BYTE* data, DWORD n) {
                                       DWORD written = 0;
                                       return hash.append(data, n) &&
@@ -554,8 +573,8 @@ void applyPendingUpdate(const Str& oldExePath, DWORD oldPid) {
             WaitForSingleObject(process.get(), 10000) != WAIT_OBJECT_0)
             return;
     }
-    if (!autoStart().empty())
-        setAutoStart(true);
+    if (!autoStart().empty() && !setAutoStart(true))
+        return;
     for (int attempt = 0; attempt < 20; ++attempt) {
         if (attempt)
             Sleep(150);

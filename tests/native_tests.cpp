@@ -13,14 +13,14 @@
 #include <iostream>
 
 void updaterTest() {
-    constexpr Version local{2, 5}, newer{2, 6};
+    constexpr Version local{2, 6}, newer{2, 7};
     assert(currentVersion() == local && productVersion(exePath()) == currentVersion());
-    assert(formatVersion(local) == L"v2.5" && formatVersion(Version{2, 5, 1, 0}) == L"v2.5.1");
-    assert(currentVersionTag() == L"v2.5");
-    for (auto text : {L"2.6", L"v2.6.0", L"V2.6.0.0"})
+    assert(formatVersion(local) == L"v2.6" && formatVersion(Version{2, 6, 1, 0}) == L"v2.6.1");
+    assert(currentVersionTag() == L"v2.6");
+    for (auto text : {L"2.7", L"v2.7.0", L"V2.7.0.0"})
         assert(parseVersion(text) == newer);
     assert((parseVersion(L"65535.0.17.65535") == Version{65535, 0, 17, 65535}));
-    assert(parseVersion(L"2.5.0.1") > local && parseVersion(L"2.5.1") > parseVersion(L"2.5.0.65535"));
+    assert(parseVersion(L"2.6.0.1") > local && parseVersion(L"2.6.1") > parseVersion(L"2.6.0.65535"));
     for (auto text : {L"", L"v", L"1", L".1", L"1.", L"1..0", L"1.2.", L"1.2.3.4.", L"1.2.3.4.5",
                       L"vV1.2", L"1.2a", L"1.2-beta", L" 1.2", L"1.2 ", L"+1.2", L"1.-2", L"65536.1",
                       L"0.65536", L"0.1.65536", L"0.1.2.65536", L"1.9999999999999999999999"})
@@ -31,16 +31,16 @@ void updaterTest() {
     assert(sha256Hex(large.data(), large.size()) ==
            L"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 
-    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.6.exe";
-    const std::string valid = R"({"version":"2.6.0.0","tag":"v2.6","file":")" + file +
-        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.6/)" + file +
+    const std::string sha(64, 'A'), file = "LogiBatteryTray_v2.7.exe";
+    const std::string valid = R"({"version":"2.7.0.0","tag":"v2.7","file":")" + file +
+        R"(","url":"https://github.com/876679875/LogiBatteryTray/releases/download/v2.7/)" + file +
         R"(","sha256":")" + sha + R"(","notes":"修复\n\u66f4新"})";
     auto change = [&](const std::string& key, const std::string& value) {
         auto copy = valid;
         return copy.replace(copy.find(key), key.size(), value);
     };
     auto release = parseUpdateManifest(valid, local);
-    assert(release && release->version == newer && release->tag == L"v2.6" &&
+    assert(release && release->version == newer && release->tag == L"v2.7" &&
            release->notes == L"修复\n更新" && release->sha256 == Str(64, L'a'));
     auto endpoints = buildDownloadEndpoints(*release);
     assert(endpoints.size() == 5 && endpoints[0].first == L"github.com" &&
@@ -54,9 +54,9 @@ void updaterTest() {
     reject("{}");
     reject(valid + "x");
     reject(valid + std::string(256 * 1024, ' '));
-    reject(change("2.6.0.0", "2.x"));
-    reject(change("{", R"({"version":"2.6",)"));
-    reject(change(R"("tag":"v2.6")", R"("tag":null)"));
+    reject(change("2.7.0.0", "2.x"));
+    reject(change("{", R"({"version":"2.7",)"));
+    reject(change(R"("tag":"v2.7")", R"("tag":null)"));
     reject(change(R"("notes":)", R"("notes":5,"other":)"));
     for (auto key : {"version", "tag", "file", "url", "sha256"})
         reject(change(key, "missing"));
@@ -64,14 +64,14 @@ void updaterTest() {
                      "https://example.com", "https://github.com ", "https://github.com\\t"})
         reject(change("https://github.com", bad));
     reject(change("876679875", "other"));
-    reject(change("download/v2.6/", "download/v2.7/"));
-    reject(change(file, "LogiBatteryTray_v2.7.exe"));
+    reject(change("download/v2.7/", "download/v2.8/"));
+    reject(change(file, "LogiBatteryTray_v2.8.exe"));
     reject(change("LogiBatteryTray/releases", "OtherRepo/releases"));
     for (auto bad : {"../", ".%2e/", "%2E%2E/", "a b/", "\\n", "\\u0000", "\\u007f", "\\\\", "?"})
         reject(change("download/", std::string("download/") + bad));
     for (auto bad : {"../LogiBatteryTray_v2.exe", "LogiBatteryTray_v..exe", "LogiBatteryTray_v1/2.exe",
                      "LogiBatteryTray_v1\\\\2.exe", "LogiBatteryTray_vC:2.exe", "LogiBatteryTray_v1:2.exe",
-                     "LogiBatteryTray_v.exe", "Other_v2.6.exe", "LogiBatteryTray_v2.exe.bat"}) {
+                     "LogiBatteryTray_v.exe", "Other_v2.7.exe", "LogiBatteryTray_v2.exe.bat"}) {
         auto bytes = change(file, bad);
         bytes.replace(bytes.rfind(file), file.size(), bad);
         reject(bytes);
@@ -82,6 +82,39 @@ void updaterTest() {
     Handle stop(CreateEventW(nullptr, TRUE, TRUE, nullptr));
     assert(stop && checkForUpdate(stop.get()).status == UpdateCheckResult::Error);
     assert(!downloadUpdate(*release, stop.get()).error.empty());
+
+    UpdateCheckResult current{UpdateCheckResult::UpToDate, {}, {}};
+    update_detail::ManifestRace late{10000, current, {}};
+    assert(!late.decide(7000) && late.deadline == 10000);
+    assert(!late.decide(9999));
+    auto result = late.decide(10000);
+    assert(result && result->status == UpdateCheckResult::UpToDate);
+    update_detail::ManifestRace early{10000, current, {}};
+    assert(!early.decide(1000) && early.deadline == 4500);
+    early.official = UpdateCheckResult{UpdateCheckResult::Available, release, {}};
+    result = early.decide(4500);
+    assert(result && result->status == UpdateCheckResult::Available);
+
+    Str dir = folder(exePath()) + L"partial-test-" + std::to_wstring(GetCurrentProcessId());
+    assert(CreateDirectoryW(dir.c_str(), nullptr));
+    Str target = dir + L"\\" + release->file, stale = target + L".part", active, other;
+    Str unrelated = target + L".notes.part", linked = target + L".1.2.3.part", original = dir + L"\\data";
+    for (const auto& path : {stale, unrelated, original}) {
+        Handle writer(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr));
+        assert(writer);
+    }
+    assert(CreateHardLinkW(linked.c_str(), original.c_str(), nullptr));
+    auto writer = update_detail::createPartial(target, active);
+    auto second = update_detail::createPartial(target, other);
+    assert(writer && second && active != stale && active != other && folder(active) == folder(target));
+    second = {};
+    update_detail::cleanPartials(folder(target));
+    for (const auto& path : {stale, other})
+        assert(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES);
+    writer = {};
+    for (const auto& path : {active, linked, original, unrelated})
+        assert(DeleteFileW(path.c_str()));
+    assert(RemoveDirectoryW(dir.c_str()));
 }
 
 void hoverTest() {
@@ -354,6 +387,27 @@ void migrationTest() {
     }
     const std::string legacy = "\xef\xbb\xbf"
         R"({"PrimaryDeviceId":null,"Skin":1,"PollIntervalSeconds":120,"extra":1.25e-4})";
+    // Copying an older portable file must not give it precedence over a newer fallback.
+    Str recent = dir + L"\\fallback.json";
+    FILETIME older{0, 0x01d80000}, newer{0, 0x01d90000};
+    assert(SetFileTime(create(source, legacy).get(), nullptr, nullptr, &older));
+    assert(SetFileTime(create(recent, R"({"PollIntervalSeconds":300})").get(), nullptr, nullptr, &newer));
+    {
+        auto reader = upgrade::openFile(source, GENERIC_READ, FILE_SHARE_READ);
+        auto file = upgrade::openFile(source, GENERIC_READ);
+        SettingsMigration migration;
+        assert(reader && file && migration.copy(file.get(), target));
+        assert(!upgrade::reopenChecked(source, file.get(), DELETE | FILE_READ_ATTRIBUTES));
+    }
+    {
+        auto file = upgrade::openFile(target, GENERIC_READ);
+        FILETIME copied{};
+        assert(file && GetFileTime(file.get(), nullptr, nullptr, &copied));
+        assert(CompareFileTime(&copied, &older) == 0);
+    }
+    assert(loadSettings(target, recent).PollIntervalSeconds == 300);
+    for (const auto& path : {source, target, backup, recent})
+        assert(DeleteFileW(path.c_str()));
     {
         create(source, legacy);
         auto original = upgrade::openFile(source, FILE_READ_ATTRIBUTES,
@@ -416,9 +470,64 @@ void protocolTest() {
     assert(decodeBattery(d, {0x10, 1, 5, 0, 0x0e, 0xe3, 0x81}) && d.mv == 3811 && d.percent == 50 &&
            d.approx && d.charge == Charge::Full);
     assert(!decodeBattery(d, {}) && !decodeBattery(d, {0x11, 1, 5, 0, 255, 255, 0}) && d.percent == 50);
+    d.online = true;
+    auto voltage = [&](BYTE status) {
+        assert(decodeBattery(d, {0x10, 1, 5, 0, 0x0e, 0xe3, status}));
+        return d.charge;
+    };
+    assert(voltage(0x80) == Charge::Charging && d.charging());
+    assert(voltage(0x82) == Charge::NotCharging && !d.charging());
+    assert(d.description().ends_with(L"未充电"));
+    assert(voltage(0x90) == Charge::Slow && d.charging());
+    assert(voltage(0x87) == Charge::Error && !d.charging());
+    for (BYTE mode = 3; mode <= 6; ++mode)
+        assert(voltage(BYTE(0x80 | mode)) == Charge::Unknown);
+    assert(voltage(0x17) == Charge::Discharging);
     d.feature = 0x1000;
     assert(decodeBattery(d, {0x11, 1, 5, 0, 42, 0, 0}) && d.percent == 42 && !d.approx);
     assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 1}) && d.percent == 42 && d.charging());
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 3}) && d.percent == 100 && d.charge == Charge::Full);
+    d.percent = -1;
+    assert(!decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 0}));
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 1}) && d.percent == -1 && d.charging());
+    assert(decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 7}) && d.percent == -1 && d.charge == Charge::Error);
+    assert(!decodeBattery(d, {0x11, 1, 5, 0, 0, 0, 8}));
+
+    HidState state;
+    auto& direct = state.channels[L"direct"];
+    direct.scanned(true, false, false, 0);
+    assert(!direct.takeRetry(9999) && direct.takeRetry(10000));
+    direct.scanned(false, true, false, 10000);
+    assert(!direct.takeRetry(30000));
+    direct.nonBattery.insert(0);
+    direct.scanned(true, false, false, 30000);
+    assert(!direct.takeRetry(40000) && !state.notification(L"direct", {0x11, 255, 5, 0}, 40000));
+    Str key = L"receiver";
+    auto& channel = state.channels[key];
+    channel.nonBattery.insert(2);
+    assert(!state.notification(key, {0x10, 2, 5, 0}, 100));
+    assert(!state.notification(key, {0x10, 1, 5, 2}, 100)); // Reply, not a notification.
+    assert(!state.notification(key, {0x10, 1, 0x41, 0, 0x40}, 100));
+    assert(state.notification(key, {0x10, 1, 0x41}, 100) == 1);
+    assert(channel.takeRetry(100) && !channel.takeRetry(10099));
+    assert(!state.notification(key, {0x10, 3, 5, 0}, 30099));
+    for (auto time : {10100, 30100, 70100, 150100}) {
+        assert(!channel.takeRetry(time - 1));
+        assert(channel.takeRetry(time));
+    }
+    assert(!channel.takeRetry(500000));
+    assert(state.notification(key, {0x11, 3, 5, 0}, 500000) == 1 && channel.takeRetry(500000));
+    d.id = L"receiver:01";
+    d.iface.key = key;
+    d.slot = 1;
+    state.cache[d.id] = d;
+    assert(!state.notification(key, {0x10, 1, 0x40, 2}, 500001));
+    channel.receiver = true;
+    assert(state.notification(key, {0x10, 1, 0x41, 0, 0x40}, 500002) == 0);
+    assert(!state.cache.at(d.id).online && !state.mergePolled(d));
+    assert(!state.notification(key, {0x10, 1, 0x40, 1}, 500003) && state.cache.contains(d.id));
+    assert(state.notification(key, {0x10, 1, 0x40, 2}, 500004) == 0);
+    assert(!state.mergePolled(d) && !state.cache.contains(d.id));
 }
 void transferTest() {
     // A private overlapped pipe exercises cancellation without opening a HID device.
@@ -466,6 +575,24 @@ void cycleTest() {
     d.online = true;
     s.EnableLowBatteryNotification = false;
     assert(!alerts.due(d, s));
+    s.EnableLowBatteryNotification = true;
+    Devices batch(5, d);
+    for (size_t i = 0; i < batch.size(); i++) {
+        batch[i].id = std::to_wstring(i);
+        batch[i].name = Str(60, L'A');
+    }
+    constexpr View suffix = L"\n请及时充电或更换电池。";
+    auto [message, ids] = alerts.formatBatch(batch, s);
+    assert(ids.size() == 4 && message.ends_with(suffix));
+    auto& alias = s.DeviceAliases[batch.back().id];
+    alias.assign(255 - message.size() - View(L"\n  18%").size(), L'B');
+    auto exact = alerts.formatBatch(batch, s);
+    assert(exact.first.size() == 255 && exact.first.ends_with(suffix) && exact.second.size() == 5);
+    alias += L'B';
+    assert(alerts.formatBatch(batch, s).second == ids);
+    alerts.delivered(ids);
+    auto remaining = alerts.formatBatch(batch, s);
+    assert(remaining.second == std::vector<Str>{batch.back().id} && remaining.first.starts_with(alias));
 }
 Devices examples(int state) {
     Devices devices(3, exampleDevice(state));
@@ -537,6 +664,12 @@ void modelessTest() {
     MSG escape{GetDlgItem(d, IDC_ALIAS), WM_KEYDOWN, VK_ESCAPE};
     assert(IsDialogMessageW(d, &escape));
     assert(!events.devices && !IsWindow(d) && s.DeviceAliases.at(L"mouse") == L"Draft");
+    s.PrimaryDeviceId = L"KEYBOARD";
+    s.HiddenDeviceIds.insert(L"headset");
+    d = events.devices = openDeviceManagerDialog(owner.get(), s, examples(0));
+    SendMessageW(d, WM_COMMAND, IDOK, 0);
+    assert(!events.devices && s.BarHiddenDeviceIds.contains(L"mouse") &&
+           !s.BarHiddenDeviceIds.contains(L"keyboard"));
     SendMessageW(a, WM_CLOSE, 0, 0);
     assert(!events.appearance && !IsWindow(a));
     assert(RemoveWindowSubclass(owner.get(), DialogEvents::observe, 1));
@@ -546,6 +679,28 @@ void modelessTest() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+}
+void colorPickerTest() {
+    Settings s;
+    HWND manager = openDeviceManagerDialog(nullptr, s, examples(0));
+    assert(manager);
+    // Run inside ChooseColorW's modal loop, when tray actions can re-enter the manager.
+    auto changeDevice = [](HWND w, UINT, UINT_PTR id, DWORD) {
+        KillTimer(w, id);
+        HWND picker = GetLastActivePopup(w);
+        assert(picker && picker != w && GetWindow(picker, GW_OWNER) == w);
+        auto& settings = *reinterpret_cast<Settings*>(id);
+        assert(openDeviceManagerDialog(nullptr, settings, {}, w) == w);
+        assert(SendDlgItemMessageW(w, IDC_LIST, LB_GETCOUNT, 0, 0) == 3);
+        SendDlgItemMessageW(w, IDC_LIST, LB_SETCURSEL, 1, 0);
+        SendMessageW(w, WM_COMMAND, MAKEWPARAM(IDC_LIST, LBN_SELCHANGE), 0);
+        SendMessageW(picker, WM_COMMAND, IDOK, 0);
+    };
+    assert(SetTimer(manager, UINT_PTR(&s), 30, changeDevice));
+    SendMessageW(manager, WM_COMMAND, IDC_DEV_COLOR, 0);
+    assert(SendDlgItemMessageW(manager, IDC_LIST, LB_GETCURSEL, 0, 0) == 1);
+    SendMessageW(manager, WM_COMMAND, IDOK, 0);
+    assert(!IsWindow(manager) && s.DeviceStyles.empty());
 }
 std::array<DWORD, 24 * 24> iconPixels(const Device& d, const Settings& s) {
     auto icon = renderIcon(d, 24, s);
@@ -769,8 +924,103 @@ void taskbarSyncTest() {
     assert(hud);
     sync();
     assert(IsWindowVisible(barWnd) && orderAbove(barWnd, tray.get()));
+
+    // An auto-hidden tray can extend onto the monitor below the primary one.
+    SetWindowPos(tray.get(), HWND_TOPMOST, m.left, m.bottom - 2, mw, 48, SWP_NOACTIVATE);
+    sync();
+    assert(bar.supported() && !IsWindowVisible(barWnd));
+    SetWindowPos(tray.get(), HWND_TOPMOST, m.left, m.top, 48, mh, SWP_NOACTIVATE);
+    sync();
+    assert(!bar.supported() && !IsWindowVisible(barWnd));
+    SetWindowPos(tray.get(), HWND_TOPMOST, m.left, m.bottom - 48, mw, 48, SWP_NOACTIVATE);
+    sync();
+    assert(bar.supported() && IsWindowVisible(barWnd));
+
+    s.LockBarPosition = false;
+    SendMessageW(barWnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+    assert(GetCapture() == barWnd);
+    sync(); // No physical button is held on the private test desktop.
+    assert(GetCapture() != barWnd);
+    SendMessageW(barWnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+    s.ShowTaskbarBar = false;
+    bar.update({}, {});
+    assert(!IsWindowVisible(barWnd) && GetCapture() != barWnd);
 }
-void uiTests() {
+template <class Done> bool pumpUntil(Done done) {
+    auto deadline = GetTickCount64() + 5000;
+    while (!done()) {
+        if (GetTickCount64() >= deadline)
+            return false;
+        MSG msg{};
+        if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message != WM_TIMER)
+                DispatchMessageW(&msg);
+        } else
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_ALLINPUT);
+    }
+    return true;
+}
+int winEventHelper() {
+    WNDCLASSW wc{};
+    wc.hInstance = instance();
+    wc.lpszClassName = L"TestFullscreenApp";
+    wc.lpfnWndProc = [](HWND w, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_APP) {
+            ShowWindow(w, SW_HIDE);
+            return 0;
+        }
+        return DefWindowProcW(w, msg, wp, lp);
+    };
+    MONITORINFO mi{sizeof mi};
+    if (!RegisterClassW(&wc) || !GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi))
+        return 1;
+    auto m = mi.rcMonitor;
+    Window app(CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, wc.lpszClassName, L"WinEvent helper",
+                               WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top,
+                               nullptr, nullptr, instance(), nullptr));
+    if (!app)
+        return 1;
+    ShowWindow(app.get(), SW_SHOWNOACTIVATE);
+    // Keep the hidden window alive until the parent observes the bar reappear.
+    if (!pumpUntil([&] { return !IsWindow(app.get()); }))
+        return 1;
+    app.release();
+    return 0;
+}
+void winEventTest(Str& desktop) {
+    MONITORINFO mi{sizeof mi};
+    assert(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi));
+    auto m = mi.rcMonitor;
+    Window tray(CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"Shell_TrayWnd", L"",
+                                WS_POPUP | WS_VISIBLE, m.left, m.bottom - 48, m.right - m.left, 48,
+                                nullptr, nullptr, instance(), nullptr));
+    Settings s;
+    TaskbarBar bar(nullptr, s);
+    assert(tray && bar);
+    bar.update(examples(0), L"WinEvent test");
+    HWND barWnd = FindWindowW(L"LogiBatteryBar", nullptr);
+    assert(barWnd && IsWindowVisible(barWnd) && KillTimer(barWnd, 1));
+
+    Str exe = exePath(), command = L"\"" + exe + L"\" --win-event-helper";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    startup.lpDesktop = desktop.data();
+    PROCESS_INFORMATION pi{};
+    assert(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                          nullptr, nullptr, &startup, &pi));
+    Handle process(pi.hProcess), thread(pi.hThread);
+    assert(pumpUntil([&] { return !IsWindowVisible(barWnd); }));
+    HWND app = FindWindowW(L"TestFullscreenApp", L"WinEvent helper");
+    DWORD pid = 0;
+    assert(app && GetWindowThreadProcessId(app, &pid) && pid == pi.dwProcessId);
+    assert(PostMessageW(app, WM_APP, 0, 0));
+    assert(pumpUntil([&] { return IsWindowVisible(barWnd); }));
+    assert(!IsWindowVisible(app) && PostMessageW(app, WM_CLOSE, 0, 0));
+    DWORD code = 1;
+    assert(WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0 &&
+           GetExitCodeProcess(process.get(), &code) && code == 0);
+}
+void uiTests(Str& desktop) {
     // Exclude out-of-process input services and their lazily loaded UI from resource counts.
     ImmDisableIME(GetCurrentThreadId());
     Gdiplus::GdiplusStartupInput input;
@@ -782,6 +1032,8 @@ void uiTests() {
     updaterTest();
     modelessTest();
     taskbarSyncTest();
+    winEventTest(desktop);
+    colorPickerTest();
     DWORD handles = 0, after = 0;
     auto gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     auto user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
@@ -803,7 +1055,9 @@ void uiTests() {
     renderTest();
     Gdiplus::GdiplusShutdown(token);
 }
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--win-event-helper")
+        return winEventHelper();
     settingsTest();
     barHiddenIdsTest();
     deviceStylesTest();
@@ -825,7 +1079,7 @@ int main() {
     assert(desktop);
     std::jthread uiThread([&] {
         assert(SetThreadDesktop(desktop.get()));
-        uiTests();
+        uiTests(name);
     });
     uiThread.join();
     std::cout << "Passed settings, JSON, migration, cleanup, HID++, notification, updater, hover, "

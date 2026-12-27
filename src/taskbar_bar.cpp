@@ -244,6 +244,8 @@ void TaskbarBar::redraw() {
 }
 void TaskbarBar::dock(bool force) {
     HWND win = bar.get(), tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (drag && !(GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000))
+        endDrag(moved);
     if (tray != watchedTray) {
         locationHook = EventHook{};
         watchedTray = nullptr;
@@ -276,14 +278,29 @@ void TaskbarBar::dock(bool force) {
     RECT r{};
     MONITORINFO mi{};
     mi.cbSize = sizeof mi;
-    HMONITOR mon = tray ? MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST) : nullptr;
-    if (!settings.ShowTaskbarBar || !tray || !IsWindowVisible(tray) || !GetWindowRect(tray, &r) ||
-        !mon || !GetMonitorInfoW(mon, &mi) ||
+    bool visible = settings.ShowTaskbarBar && tray && IsWindowVisible(tray) && GetWindowRect(tray, &r) &&
+                   r.bottom > r.top && r.right > r.left;
+    if (visible) {
+        bool supportedNow = r.bottom - r.top <= r.right - r.left;
+        if (horizontal != supportedNow) {
+            horizontal = supportedNow;
+            if (parent)
+                PostMessageW(parent, WM_BAR_SUPPORT_CHANGED, 0, 0);
+        }
+        auto mon = MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST);
+        const auto& m = mi.rcMonitor;
+        if (GetMonitorInfoW(mon, &mi) && r.left >= m.left - 1 && r.top >= m.top - 1 &&
+            r.right <= m.right + 1 && r.bottom <= m.bottom + 1)
+            trayMonitor = mon;
+        else if (!trayMonitor || !GetMonitorInfoW(trayMonitor, &mi))
+            visible = GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi) != FALSE;
+    }
+    if (!visible || !horizontal ||
         r.top >= mi.rcMonitor.bottom - 6 || r.bottom <= mi.rcMonitor.top + 6 ||
         r.left >= mi.rcMonitor.right - 6 || r.right <= mi.rcMonitor.left + 6 ||
-        r.bottom <= r.top || r.right <= r.left ||
         taskbarOccluded(tray, win, mi.rcMonitor, r)) {
         if (IsWindowVisible(win)) {
+            endDrag(moved);
             ShowWindow(win, SW_HIDE);
             hover = false;
         }
@@ -329,6 +346,19 @@ void TaskbarBar::afterMenu() {
     dock(false);
     SetTimer(bar.get(), 2, 60, nullptr);
 }
+void TaskbarBar::endDrag(bool save) {
+    drag = moved = leftDown = rightDown = false;
+    if (GetCapture() == bar.get())
+        ReleaseCapture();
+    if (save)
+        PostMessageW(parent, WM_SETTINGS_CHANGED, 0, 0);
+    POINT p{};
+    RECT r{};
+    if (hover && (!GetCursorPos(&p) || !GetWindowRect(bar.get(), &r) || !PtInRect(&r, p))) {
+        hover = false;
+        redraw();
+    }
+}
 void TaskbarBar::mouse(UINT msg) {
     POINT p{};
     GetCursorPos(&p);
@@ -366,23 +396,18 @@ void TaskbarBar::mouse(UINT msg) {
             }
         }
     } else if (msg == WM_CAPTURECHANGED) {
-        if (drag && moved)
-            PostMessageW(parent, WM_SETTINGS_CHANGED, 0, 0);
-        drag = moved = leftDown = rightDown = false;
+        endDrag(moved);
     } else if (msg == WM_LBUTTONUP) {
-        bool wasDown = std::exchange(leftDown, false);
-        bool save = drag && moved;
-        drag = moved = false;
-        if (GetCapture() == win)
-            ReleaseCapture();
-        if (!wasDown && !save)
+        bool menu = leftDown && !moved;
+        endDrag(moved);
+        if (!menu)
             return;
         if (hover) {
             hover = false;
             redraw();
         }
         SendMessageW(tooltip.get(), TTM_POP, 0, 0);
-        PostMessageW(parent, save ? WM_SETTINGS_CHANGED : WM_BAR_MENU, WPARAM(p.x), LPARAM(p.y));
+        PostMessageW(parent, WM_BAR_MENU, WPARAM(p.x), LPARAM(p.y));
     } else if (msg == WM_RBUTTONUP) {
         bool wasDown = std::exchange(rightDown, false);
         if (!wasDown || drag)

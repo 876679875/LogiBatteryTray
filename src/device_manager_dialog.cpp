@@ -1,6 +1,7 @@
 #include "device_manager_dialog.h"
 #include "color_picker.h"
 #include "taskbar_bar.h"
+#include "tray_app.h"
 namespace {
 struct Manager {
     HWND notifyOwner;
@@ -11,6 +12,7 @@ struct Manager {
         : notifyOwner(owner), s(settings), copy(settings), devices(std::move(list)) {}
     Devices devices;
     int selected = -1;
+    bool pickingColor = false;
     Str normalColor;
     COLORREF custom[16]{};
     ui::DialogUi view;
@@ -189,6 +191,12 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDOK || id == IDCANCEL) {
             if (id == IDOK) {
                 m->store(w);
+                auto& draft = m->copy;
+                if (std::none_of(m->devices.begin(), m->devices.end(), [&](const Device& d) {
+                        return !draft.HiddenDeviceIds.contains(d.id) && !draft.BarHiddenDeviceIds.contains(d.id);
+                    }))
+                    if (auto primary = primaryDevice(m->devices, draft))
+                        draft.BarHiddenDeviceIds.erase(primary->id);
                 m->s.DeviceAliases = std::move(m->copy.DeviceAliases);
                 m->s.HiddenDeviceIds = std::move(m->copy.HiddenDeviceIds);
                 m->s.BarHiddenDeviceIds = std::move(m->copy.BarHiddenDeviceIds);
@@ -209,8 +217,24 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             m->store(w);
         } else if ((code == CBN_SELCHANGE && (id == IDC_DEV_SKIN || id == IDC_DEV_ICON || id == IDC_DEV_NUM)) ||
                  (code == BN_CLICKED && (id == IDC_DEV_COLOR || id == IDC_DEV_COLOR_RESET))) {
-            if (id == IDC_DEV_COLOR && !chooseColor(w, m->normalColor, m->swatch(), m->custom))
-                return TRUE;
+            if (id == IDC_DEV_COLOR) {
+                if (m->pickingColor || m->selected < 0)
+                    return TRUE;
+                Str targetId = m->devices[m->selected].id, picked;
+                COLORREF custom[16];
+                std::copy_n(m->custom, 16, custom);
+                m->pickingColor = true;
+                bool ok = chooseColor(w, picked, m->swatch(), custom);
+                if (!IsWindow(w) || GetWindowLongPtrW(w, DWLP_USER) != LONG_PTR(m))
+                    return TRUE;
+                m->pickingColor = false;
+                if (m->selected < 0 || m->devices[m->selected].id != targetId)
+                    return TRUE;
+                std::copy_n(custom, 16, m->custom);
+                if (!ok)
+                    return TRUE;
+                m->normalColor = std::move(picked);
+            }
             if (id == IDC_DEV_COLOR_RESET)
                 m->normalColor.clear();
             m->store(w);
@@ -225,6 +249,10 @@ INT_PTR CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 HWND openDeviceManagerDialog(HWND owner, Settings& s, Devices devices, HWND existing) {
     if (IsWindow(existing)) {
         auto m = reinterpret_cast<Manager*>(GetWindowLongPtrW(existing, DWLP_USER));
+        if (!m || m->pickingColor) {
+            SetForegroundWindow(GetLastActivePopup(existing));
+            return existing;
+        }
         m->store(existing);
         Str previous = m->selected < 0 ? Str{} : m->devices[m->selected].id;
         m->devices = std::move(devices);

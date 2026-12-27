@@ -95,13 +95,18 @@
 
 ```powershell
 # 输出本机 HID++ 设备探测与耗时日志（公开分享前请留意其中包含的设备接口标识）
-.\build\LogiBatteryTray_v2.5.exe --probe | Out-Host
+.\build\LogiBatteryTray_v2.6.exe --probe | Out-Host
 
 # 导出全套皮肤与状态对比预览图
-Start-Process .\build\LogiBatteryTray_v2.5.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
+Start-Process .\build\LogiBatteryTray_v2.6.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
 ```
 
 ## 更新记录
+
+### v2.6
+- 修复多设备启动漏检、接收器解除配对残留以及 `0x1000` / `0x1001` 协议充电与满电状态识别错误。
+- 加固在线更新与跨目录升级流程：修复 CDN 竞速超时误报、单端点慢速下载阻塞回退、残留 `.part` 阻塞重试、配置迁移时间戳回退与后台清理退出阻塞。
+- 修复上下双屏自动隐藏任务栏横条错位、Win10 垂直任务栏自动回退托盘图标、横条拖动松手粘连、选色重入设备管理与多设备低电量提醒截断问题。
 
 ### v2.5
 - 修复双屏与多屏场景下主屏全屏时点击副屏任务栏或弹层导致电量横条误显的问题，改按主屏任务栏 `Shell_TrayWnd` 真实 Z 轴遮挡关系判定，并修复桌面顶层 `EVENT_OBJECT_REORDER` 事件监听，确保与主屏任务栏严格同步显隐。

@@ -189,27 +189,11 @@ class Controller {
         return result;
     }
     size_t primary(const Devices& v) const {
-        size_t best = 0;
-        int score = -1;
-        for (size_t i = 0; i < v.size(); i++) {
-            auto& d = v[i];
-            if (!_wcsicmp(s.PrimaryDeviceId.c_str(), d.id.c_str()))
-                return i;
-            int rank = 0;
-            if (d.type == 3) {
-                auto original = std::find_if(devices.begin(), devices.end(), [&](const Device& item) {
-                    return item.id == d.id;
-                });
-                Str model = original == devices.end() ? d.name : original->name;
-                CharUpperBuffW(model.data(), DWORD(model.size()));
-                rank = model.find(L"PRO X") != Str::npos || model.find(L"SUPERLIGHT") != Str::npos ? 2 : 1;
-            }
-            if (rank > score) {
-                best = i;
-                score = rank;
-            }
-        }
-        return best;
+        if (auto best = primaryDevice(devices, s))
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].id == best->id)
+                    return i;
+        return 0;
     }
     bool offline() const {
         auto v = visible();
@@ -242,18 +226,8 @@ class Controller {
         });
     }
     void notify() {
-        Str message;
-        std::vector<Str> ids;
-        for (const auto& d : devices) {
-            if (!alerts.due(d, s))
-                continue;
-            const auto& name = s.DeviceAliases.contains(d.id) ? s.DeviceAliases.at(d.id) : d.name;
-            if (!message.empty())
-                message += L"\n";
-            message += name.substr(0, 48) + L"  " + std::to_wstring(d.percent) + L"%";
-            ids.push_back(d.id);
-        }
-        if (!ids.empty() && balloon(L"罗技设备电量偏低", message + L"\n请及时充电或更换电池。"))
+        auto [message, ids] = alerts.formatBatch(devices, s);
+        if (!ids.empty() && balloon(L"罗技设备电量偏低", message))
             alerts.delivered(ids);
     }
     bool balloon(const Str& title, const Str& message) {
@@ -375,7 +349,7 @@ class Controller {
         if (shown.empty())
             shown.emplace_back();
         bar.update(shown, tip);
-        bool barActive = s.ShowTaskbarBar && bar;
+        bool barActive = s.ShowTaskbarBar && bar && bar.supported();
         size_t count = barActive ? (s.ShowTrayIconWithBar ? 1 : 0) : shown.size();
         icons.resize(count);
         int size = std::max(16, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()));
@@ -461,7 +435,7 @@ class Controller {
             break;
         case Refresh:
         case Rescan:
-            refresh(id == Rescan);
+            refresh(id == Rescan || devices.empty());
             save = false;
             break;
         case Appearance:
@@ -642,6 +616,9 @@ class Controller {
             return 0;
         case WM_BAR_MENU:
             popup({LONG(wp), LONG(lp)});
+            return 0;
+        case WM_BAR_SUPPORT_CHANGED:
+            paint();
             return 0;
         case WM_DIALOG_CLOSED:
             if (HWND(wp) == appearanceWnd)

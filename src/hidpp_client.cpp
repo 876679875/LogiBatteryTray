@@ -4,7 +4,7 @@ Str Device::description() const {
     static constexpr const wchar_t* types[] = {L"键盘",   L"遥控器", L"数字键盘", L"鼠标", L"触控板",
                                                L"轨迹球", L"演示器", L"接收器",   L"耳机"};
     static constexpr const wchar_t* states[] = {L"使用中", L"充电中",   L"慢速充电",
-                                                L"已充满", L"充电异常", L"未知"};
+                                                L"已充满", L"充电异常", L"未充电", L"未知"};
     Str level = percent < 0 ? L"--" : (approx ? L"≈" : L"") + std::to_wstring(percent) + L"%";
     return Str(type < 9 ? types[type] : L"设备") + L"  " + name + L"  " + level + L"  " +
            (online ? states[int(charge)] : L"休眠 / 离线");
@@ -59,20 +59,23 @@ bool decodeBattery(Target& d, const Report& r) {
         level = voltagePercent(mv);
         approx = true;
         int mode = status & 7;
-        charge = !(status & 128) ? Charge::Discharging
-                 : mode == 1     ? Charge::Full
-                 : mode == 2     ? Charge::Slow
-                 : mode == 7     ? Charge::Error
-                                 : Charge::Charging;
+        charge = !(status & 0x80) ? Charge::Discharging
+                 : mode == 0      ? (status & 0x10 ? Charge::Slow : Charge::Charging)
+                 : mode == 1      ? Charge::Full
+                 : mode == 2      ? Charge::NotCharging
+                 : mode == 7      ? Charge::Error
+                                  : Charge::Unknown;
         break;
     }
     case 0x1000: {
         if (a > 0 && a <= 100)
             level = a;
         constexpr Charge states[] = {Charge::Discharging, Charge::Charging, Charge::Charging, Charge::Full,
-                                     Charge::Slow,        Charge::Error,    Charge::Error};
-        if (status < 7)
+                                     Charge::Slow,        Charge::Error,    Charge::Error, Charge::Error};
+        if (status < 8)
             charge = states[status];
+        if (charge == Charge::Full && level < 0)
+            level = 100;
         break;
     }
     default:
@@ -82,10 +85,11 @@ bool decodeBattery(Target& d, const Report& r) {
         d.percent = level;
         d.approx = approx;
     }
-    if (charge != Charge::Unknown)
+    if (charge != Charge::Unknown || d.feature == 0x1001)
         d.charge = charge;
-    // Legacy status-only events may update a previously measured battery.
-    return level >= 0 || (d.feature == 0x1000 && d.percent >= 0 && charge != Charge::Unknown);
+    if (d.feature == 0x1000)
+        return charge != Charge::Unknown && (d.percent >= 0 || charge != Charge::Discharging);
+    return level >= 0;
 }
 namespace {
 struct Channel {
@@ -127,16 +131,18 @@ struct Channel {
                 return r;
         }
     }
-    BYTE lookup(USHORT id) {
+    std::optional<BYTE> lookup(USHORT id) {
         auto reply = request(0, 0, {BYTE(id >> 8), BYTE(id)});
-        return reply ? (*reply)[4] : 0;
+        if (!reply)
+            return {};
+        return (*reply)[4];
     }
     bool battery(Target& d) {
         slot = d.slot;
         auto response = request(d.index, d.feature == 0x1004 ? 1 : 0, {}, 350);
         return response && decodeBattery(d, *response);
     }
-    std::optional<Target> probe(BYTE address) {
+    std::optional<Target> probe(BYTE address, std::set<BYTE>* nonBattery = nullptr) {
         slot = address;
         auto ping = request(0, 1, {0, 0, 0x5a}, 90);
         if (!ping || (*ping)[4] < 2 || (*ping)[6] != 0x5a)
@@ -150,7 +156,7 @@ struct Channel {
         d.online = true;
         d.id = iface.key + L":" + hex(slot);
         d.name = L"Logitech 0x" + hex(d.pid, 4);
-        if (BYTE name = lookup(5)) {
+        if (BYTE name = lookup(5).value_or(0)) {
             auto len = request(name, 0);
             if (len && (*len)[4] <= 128) {
                 int total = (*len)[4];
@@ -172,11 +178,15 @@ struct Channel {
             if (auto type = request(name, 2))
                 d.type = (*type)[4];
         }
+        bool unsupported = true;
         for (USHORT id : std::array<USHORT, 3>{0x1004, 0x1001, 0x1000}) {
             d.feature = id;
             d.soc = false;
             d.charge = Charge::Unknown;
-            d.index = lookup(id);
+            auto index = lookup(id);
+            // Only three explicit zero indexes confirm absence. A timeout is inconclusive.
+            unsupported = unsupported && index == 0;
+            d.index = index.value_or(0);
             if (!d.index)
                 continue;
             if (id == 0x1004)
@@ -185,13 +195,17 @@ struct Channel {
             if (battery(d))
                 return d;
         }
+        if (nonBattery && unsupported)
+            nonBattery->insert(direct(slot) ? 0 : slot);
         return {};
     }
 };
 struct Group {
     Interface iface;
-    std::vector<Target> devices;
-    bool receiver = false;
+    std::vector<Target> devices, found;
+    std::set<BYTE> nonBattery;
+    ULONGLONG pairingRevision = 0;
+    bool receiver = false, retry = false;
     void run(bool full, HANDLE cancel, bool interactive) {
         Channel channel{iface, iface.open(true), cancel, interactive};
         if (!full) {
@@ -206,30 +220,62 @@ struct Group {
                         d = std::move(*fresh);
                     }
             }
-            return;
+            if (!retry)
+                return;
         }
         if (!channel.file)
             return;
-        if (auto d = channel.probe(255)) {
-            devices.push_back(*d);
-            return;
-        }
-        for (BYTE slot = 1; slot <= 6; slot++)
-            if (auto d = channel.probe(slot))
-                devices.push_back(*d);
-        if (devices.empty())
-            if (auto d = channel.probe(0)) {
-                devices.push_back(*d);
-                return;
+        auto discover = [&](BYTE slot) {
+            if (nonBattery.contains(direct(slot) ? 0 : slot) ||
+                std::any_of(devices.begin(), devices.end(), [&](auto& d) { return matches(slot, d.slot); }))
+                return false;
+            if (auto d = channel.probe(slot, &nonBattery)) {
+                found.push_back(std::move(*d));
+                return true;
             }
-        receiver = channel.receiverReply || !devices.empty();
+            return false;
+        };
+        if (discover(255))
+            return;
+        for (BYTE slot = 1; slot <= 6; slot++)
+            discover(slot);
+        if (found.empty() && discover(0))
+            return;
+        receiver = channel.receiverReply || !found.empty();
     }
 };
 } // namespace
+void HidState::Discovery::scanned(bool full, bool found, bool receiverReply, ULONGLONG now) {
+    if (receiverReply || (full && found))
+        receiver = receiverReply;
+    if (!full && retries > retryCount)
+        return; // A new notification arrived during the probe.
+    if (found || (!receiver && nonBattery.contains(0)))
+        retries = 0;
+    else if (full) {
+        retries = retryCount;
+        next = now + 10000;
+    }
+}
+bool HidState::Discovery::takeRetry(ULONGLONG now) {
+    if (!retries || now < next)
+        return false;
+    next = now + (10000ULL << (retryCount + 1 - retries));
+    --retries;
+    return true;
+}
+bool HidState::mergePolled(const Target& d) {
+    auto it = cache.find(d.id);
+    if (it == cache.end())
+        return false; // Unpaired while the poll was in flight.
+    if (it->second.revision == d.revision)
+        it->second = d;
+    return it->second.online;
+}
 Devices HidClient::snapshot() {
     std::lock_guard lock(mutex);
     Devices out;
-    for (auto& [id, d] : cache)
+    for (auto& [id, d] : state.cache)
         out.push_back(d);
     std::stable_sort(out.begin(), out.end(), [](auto& a, auto& b) {
         return a.type == b.type ? a.name < b.name : a.type == 3 || (b.type != 3 && a.type < b.type);
@@ -242,12 +288,24 @@ void HidClient::poll(bool full, Str* trace) {
     std::map<Str, Group> groups;
     if (!full) {
         std::lock_guard lock(mutex);
-        for (auto& [id, d] : cache) {
+        for (auto& [id, d] : state.cache) {
             auto& g = groups[d.iface.key];
             g.iface = d.iface;
             g.devices.push_back(d);
         }
-        full = groups.empty();
+        auto now = GetTickCount64();
+        for (auto& [key, channel] : state.channels) {
+            if (!channel.takeRetry(now))
+                continue;
+            auto& g = groups[key];
+            g.iface = channel.iface;
+            g.retry = true;
+            g.nonBattery = channel.nonBattery;
+            g.pairingRevision = channel.pairingRevision;
+        }
+        full = groups.empty() && state.channels.empty();
+        if (groups.empty() && !full)
+            return;
     }
     std::vector<Interface> all;
     if (full) {
@@ -275,32 +333,32 @@ void HidClient::poll(bool full, Str* trace) {
     } // Join all channels before merging. No HID calls while holding mutex.
     if (WaitForSingleObject(quit.get(), 0) != WAIT_TIMEOUT)
         return;
-    bool any = false;
+    bool any = false, rescan = false;
     {
         std::lock_guard lock(mutex);
         if (full) {
-            std::erase_if(cache, [&](auto& pair) { return !groups.contains(pair.second.iface.key); });
-            std::erase_if(receivers, [&](auto& key) { return !groups.contains(key); });
-            for (auto& [id, d] : cache)
+            std::erase_if(state.cache, [&](auto& pair) { return !groups.contains(pair.second.iface.key); });
+            std::erase_if(state.channels, [&](auto& pair) { return !groups.contains(pair.first); });
+            for (auto& [id, d] : state.cache)
                 d.online = false;
         }
         for (auto& [key, g] : groups) {
-            if (g.receiver)
-                receivers.insert(key);
-            else if (full && !g.devices.empty())
-                receivers.erase(key);
-            for (auto& d : g.devices) {
-                auto& old = cache[d.id];
-                if (!full && old.revision != d.revision) {
-                    any |= old.online;
-                    continue;
-                }
-                old = d;
-                any |= d.online;
+            for (const auto& d : g.devices)
+                any |= state.mergePolled(d);
+            auto& channel = state.channels[key];
+            if (!full && (!g.retry || channel.pairingRevision != g.pairingRevision))
+                continue;
+            channel.iface = g.iface;
+            channel.nonBattery = std::move(g.nonBattery);
+            channel.scanned(full, !g.found.empty(), g.receiver, GetTickCount64());
+            for (auto& d : g.found) {
+                state.cache[d.id] = std::move(d);
+                any = true;
             }
         }
+        rescan = !full && !any && !state.cache.empty();
     }
-    if (!full && !any && (!sink || idleTime() < 120000)) {
+    if (rescan && (!sink || idleTime() < 120000)) {
         poll(true, trace);
         return;
     }
@@ -314,6 +372,73 @@ void HidClient::stopListeners() {
     SetEvent(stopListening.get());
     listeners.clear();
 }
+std::optional<int> HidState::notification(const Str& key, const Report& r, ULONGLONG now) {
+    BYTE slot = r[1];
+    if (slot > 6 && !direct(slot))
+        return {};
+    auto ch = channels.find(key);
+    if (ch == channels.end())
+        return {};
+    auto& channel = ch->second;
+    auto it = std::find_if(cache.begin(), cache.end(), [&](const auto& item) {
+        return item.second.iface.key == key && matches(slot, item.second.slot);
+    });
+    bool receiverEvent = r[0] == 0x10 && !direct(slot);
+    if (receiverEvent && r[2] == 0x40 && r[3] == 0x02 && channel.receiver) {
+        ++channel.pairingRevision;
+        channel.nonBattery.erase(slot);
+        if (it == cache.end())
+            return {};
+        cache.erase(it);
+        return 0;
+    }
+    bool link = receiverEvent && r[2] == 0x41;
+    bool up = link && !(r[4] & 0x40);
+    if (!link && ((r[3] & 15) || !r[2] || r[2] >= 0x80))
+        return {};
+    if (it == cache.end()) {
+        if ((link && !up) || channel.nonBattery.contains(direct(slot) ? 0 : slot) ||
+            now < channel.cooldown)
+            return {};
+        channel.cooldown = now + 30000;
+        channel.next = now;
+        channel.retries = Discovery::retryCount + 1; // Include an immediate wake probe.
+        return 1;
+    }
+    auto& d = it->second;
+    if (link) {
+        if (!channel.receiver)
+            return {};
+        bool changed = d.online || up;
+        d.online = false;
+        if (up) {
+            d.index = 0;
+            d.feature = 0;
+            d.soc = d.approx = false;
+            d.percent = -1;
+            d.mv = 0;
+            d.charge = Charge::Unknown;
+            d.name = L"Logitech 0x" + hex(d.pid, 4);
+            d.type = 255;
+        }
+        ++d.revision;
+        if (changed)
+            return up ? 1 : 0;
+    } else if (!d.online)
+        return 1;
+    else if (r[2] == d.index && r[3] == 0) {
+        auto previous = d.charge;
+        bool capacity = decodeBattery(d, r);
+        bool changed = capacity || previous != d.charge;
+        if (changed)
+            ++d.revision;
+        if (!capacity && d.feature == 0x1004)
+            return 1;
+        if (changed)
+            return 0;
+    }
+    return {};
+}
 void HidClient::listen(Interface iface) {
     auto h = iface.open(false);
     if (!h)
@@ -325,51 +450,12 @@ void HidClient::listen(Interface iface) {
             return;
         if (!valid(r, n))
             continue;
-        BYTE slot = r[1];
-        bool changed = false;
-        int wake = 0;
+        std::optional<int> wake;
         {
             std::lock_guard lock(mutex);
-            Target* d = nullptr;
-            for (auto& [id, item] : cache)
-                if (item.iface.key == iface.key && matches(slot, item.slot)) {
-                    d = &item;
-                    break;
-                }
-            if (r[0] == 0x10 && r[2] == 0x41 && slot >= 1 && slot <= 6 && receivers.contains(iface.key)) {
-                bool up = !(r[4] & 0x40);
-                if (d) {
-                    changed = d->online || up;
-                    d->online = false;
-                    if (up) {
-                        d->index = 0;
-                        d->feature = 0;
-                        d->soc = d->approx = false;
-                        d->percent = -1;
-                        d->mv = 0;
-                        d->charge = Charge::Unknown;
-                        d->name = L"Logitech 0x" + hex(d->pid, 4);
-                        d->type = 255;
-                    }
-                    ++d->revision;
-                }
-                if (up)
-                    wake = d ? 1 : 2;
-            } else if (d && !(r[3] & 15) && r[2] != 0 && r[2] < 0x80) {
-                if (!d->online)
-                    wake = 1;
-                else if (r[2] == d->index && r[3] == 0) {
-                    auto previous = d->charge;
-                    bool capacity = decodeBattery(*d, r);
-                    changed = capacity || previous != d->charge;
-                    if (!capacity && d->feature == 0x1004)
-                        wake = 1;
-                }
-                if (changed)
-                    ++d->revision;
-            }
+            wake = state.notification(iface.key, r, GetTickCount64());
         }
-        if (changed || wake)
-            PostMessageW(sink, WM_HID_CHANGED, WPARAM(wake), 0);
+        if (wake)
+            PostMessageW(sink, WM_HID_CHANGED, WPARAM(*wake), 0);
     }
 }

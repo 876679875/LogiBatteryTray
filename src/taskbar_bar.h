@@ -1,6 +1,7 @@
 #pragma once
 #include "renderer.h"
 constexpr UINT WM_BAR_MENU = WM_APP + 2, WM_SETTINGS_CHANGED = WM_APP + 3;
+constexpr UINT WM_BAR_SUPPORT_CHANGED = WM_APP + 13;
 class TaskbarBar {
     HWND parent;
     Settings& settings;
@@ -10,7 +11,8 @@ class TaskbarBar {
     using EventHook = Owner<HWINEVENTHOOK, UnhookWinEvent>;
     EventHook foregroundHook, minimizeHook, visibilityHook, cloakHook, reorderHook, locationHook, fgLocationHook;
     HWND watchedTray = nullptr, watchedFg = nullptr;
-    bool syncQueued = false;
+    HMONITOR trayMonitor{};
+    bool syncQueued = false, horizontal = true;
     bool hover = false, drag = false, moved = false, leftDown = false, rightDown = false;
     int height = 48, width = 0, bh = 0;
     LONG start = 0, origin = 0;
@@ -20,11 +22,13 @@ class TaskbarBar {
     void redraw();
     void dock(bool force);
     void mouse(UINT);
+    void endDrag(bool save);
 
   public:
     TaskbarBar(HWND owner, Settings& s);
     ~TaskbarBar();
     void update(Devices devices, Str text);
     void afterMenu();
+    bool supported() const { return horizontal; }
     explicit operator bool() const { return bool(bar); }
 };

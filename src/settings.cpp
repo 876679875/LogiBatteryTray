@@ -330,12 +330,17 @@ bool SettingsMigration::valid(HANDLE source) {
 }
 bool SettingsMigration::copy(HANDLE source, const Str& target) {
     auto data = readSettings(source);
-    if (!Settings::parse(data, true))
+    FILETIME modified{};
+    if (!Settings::parse(data, true) || !GetFileTime(source, nullptr, nullptr, &modified))
         return false;
     // Keep both verified files locked until the caller finishes source cleanup.
     auto dest = verifiedCopy(target, data);
     if (!dest)
         return false;
+    if (!SetFileTime(dest.get(), nullptr, nullptr, &modified)) {
+        deleteByHandle(dest.get());
+        return false;
+    }
     auto saved = verifiedCopy(target + L".bak", data);
     if (!saved) {
         deleteByHandle(dest.get());

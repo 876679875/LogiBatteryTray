@@ -24,9 +24,16 @@ jobs:
             throw 'Executable version must match the release tag'
           }
           $exe = $files[0].FullName
-          $version = (Get-Item $exe).VersionInfo.FileVersion
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+(\.[0-9]+){1,3}$') { throw "Invalid release tag: $tag" }
+          $parts = [uint16[]]($tag.Substring(1).Split('.'))
+          $version = ($parts + @(0, 0))[0..3] -join '.'
+          $info = (Get-Item $exe).VersionInfo
+          $fixed = $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart -join '.'
+          if ($info.ProductName -cne 'LogiBatteryTray' -or $fixed -ne $version -or $info.FileVersion -ne $version) {
+            throw "Executable product or version does not match LogiBatteryTray $version"
+          }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $file = $files[0].Name
           $changes = (Get-Content -Raw -Encoding utf8 CHANGELOG.md) -split '(?m)^## ' |
             Where-Object { $_.StartsWith("$tag`n") -or $_.StartsWith("$tag`r`n") } |
@@ -46,18 +53,27 @@ jobs:
           }
           $manifest | ConvertTo-Json | Set-Content -LiteralPath build/update.json -Encoding utf8NoBOM
           gh release create "$env:GITHUB_REF_NAME" $exe build/update.json --verify-tag --generate-notes --title "LogiBatteryTray $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
 
           # 将最新 update.json 回写至 main 分支供 jsDelivr 官方 CDN 极速分发，并主动刷新 CDN 缓存
           git config user.name "github-actions[bot]"
+          if ($LASTEXITCODE -ne 0) { throw 'git config user.name failed' }
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ($LASTEXITCODE -ne 0) { throw 'git config user.email failed' }
           git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
           git checkout -B main origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'git checkout failed' }
           Copy-Item -LiteralPath build/update.json -Destination update.json -Force
           git add update.json
+          if ($LASTEXITCODE -ne 0) { throw 'git add failed' }
           git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE -gt 1) { throw 'git diff failed' }
+          if ($LASTEXITCODE -eq 1) {
             git commit -m "chore: update update.json for $tag [skip ci]"
+            if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
             git push origin main
+            if ($LASTEXITCODE -ne 0) { throw 'git push failed' }
           }
           try {
             Invoke-WebRequest -Uri "https://purge.jsdelivr.net/gh/876679875/LogiBatteryTray@main/update.json" -TimeoutSec 10 | Out-Null

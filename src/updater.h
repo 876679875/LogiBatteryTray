@@ -20,6 +20,16 @@ struct DownloadResult {
     Handle pin; // Deny replacement between verification and CreateProcessW.
 };
 
+namespace update_detail {
+struct ManifestRace {
+    ULONGLONG deadline;
+    std::optional<UpdateCheckResult> cdn, official;
+    std::optional<UpdateCheckResult> decide(ULONGLONG now);
+};
+Handle createPartial(const Str& target, Str& path);
+void cleanPartials(const Str& dir);
+} // namespace update_detail
+
 std::optional<Version> parseVersion(View text);
 Str formatVersion(Version version);
 Str currentVersionTag();
