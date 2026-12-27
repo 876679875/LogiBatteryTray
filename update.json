@@ -1,8 +1,8 @@
 {
-  "version": "2.6.0.0",
-  "tag": "v2.6",
-  "file": "LogiBatteryTray_v2.6.exe",
-  "url": "https://github.com/876679875/LogiBatteryTray/releases/download/v2.6/LogiBatteryTray_v2.6.exe",
-  "sha256": "f512dfe27c7d207e8380326e81e4701510c08ccc99a3359f5c6b988ad52a7b7c",
-  "notes": "- 修复多设备启动漏检、接收器解除配对残留及旧版 HID++ 协议（`0x1000` / `0x1001`）充电与满电状态识别错误。\n- 加固在线更新与升级迁移：修复 CDN 竞速超时误报、慢代理阻塞镜像回退、残留 `.part` 临时文件卡死重试，以及跨目录升级配置时间戳与开机自启回退保护。\n- 修复上下双屏自动隐藏任务栏横条错位、Win10 垂直任务栏自动回退托盘图标、横条拖动松手粘连、选色期间重入设备管理错改设备颜色与多设备低电量通知截断问题。"
+  "version": "2.6.1.0",
+  "tag": "v2.6.1",
+  "file": "LogiBatteryTray_v2.6.1.exe",
+  "url": "https://github.com/876679875/LogiBatteryTray/releases/download/v2.6.1/LogiBatteryTray_v2.6.1.exe",
+  "sha256": "95bdd86ab72c048cde4ca451b4a3cfc9a9a6a90706ca5b0a2691dbbaa96d9e9c",
+  "notes": "- 修复点击桌面或切换到副屏使主任务栏降为非置顶时，后台全透明分层覆盖窗（如 NVIDIA GeForce Overlay）被误判为全屏应用导致电量横条消失的问题。"
 }
