@@ -95,13 +95,16 @@
 
 ```powershell
 # 输出本机 HID++ 设备探测与耗时日志（公开分享前请留意其中包含的设备接口标识）
-.\build\LogiBatteryTray_v2.6.exe --probe | Out-Host
+.\build\LogiBatteryTray_v2.6.1.exe --probe | Out-Host
 
 # 导出全套皮肤与状态对比预览图
-Start-Process .\build\LogiBatteryTray_v2.6.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
+Start-Process .\build\LogiBatteryTray_v2.6.1.exe -ArgumentList '--preview-sheet build\preview.png' -Wait
 ```
 
 ## 更新记录
+
+### v2.6.1
+- 修复点击桌面或切至副屏时，后台全透明分层覆盖窗（如 NVIDIA GeForce Overlay）被误判为全屏应用导致主任务栏电量横条消失的问题。
 
 ### v2.6
 - 修复多设备启动漏检、接收器解除配对残留以及 `0x1000` / `0x1001` 协议充电与满电状态识别错误。

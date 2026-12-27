@@ -13,14 +13,14 @@
 #include <iostream>
 
 void updaterTest() {
-    constexpr Version local{2, 6}, newer{2, 7};
+    constexpr Version local{2, 6, 1, 0}, newer{2, 7};
     assert(currentVersion() == local && productVersion(exePath()) == currentVersion());
-    assert(formatVersion(local) == L"v2.6" && formatVersion(Version{2, 6, 1, 0}) == L"v2.6.1");
-    assert(currentVersionTag() == L"v2.6");
+    assert(formatVersion(local) == L"v2.6.1" && formatVersion(Version{2, 6, 0, 0}) == L"v2.6");
+    assert(currentVersionTag() == L"v2.6.1");
     for (auto text : {L"2.7", L"v2.7.0", L"V2.7.0.0"})
         assert(parseVersion(text) == newer);
     assert((parseVersion(L"65535.0.17.65535") == Version{65535, 0, 17, 65535}));
-    assert(parseVersion(L"2.6.0.1") > local && parseVersion(L"2.6.1") > parseVersion(L"2.6.0.65535"));
+    assert(parseVersion(L"2.6.1.1") > local && parseVersion(L"2.6.2") > parseVersion(L"2.6.1.65535"));
     for (auto text : {L"", L"v", L"1", L".1", L"1.", L"1..0", L"1.2.", L"1.2.3.4.", L"1.2.3.4.5",
                       L"vV1.2", L"1.2a", L"1.2-beta", L" 1.2", L"1.2 ", L"+1.2", L"1.-2", L"65536.1",
                       L"0.65536", L"0.1.65536", L"0.1.2.65536", L"1.9999999999999999999999"})
@@ -924,6 +924,40 @@ void taskbarSyncTest() {
     assert(hud);
     sync();
     assert(IsWindowVisible(barWnd) && orderAbove(barWnd, tray.get()));
+
+    // 7. Clicking the desktop can demote Shell_TrayWnd to non-topmost just above Progman while
+    //    invisible fullscreen overlays (e.g. NVIDIA GeForce Overlay with LWA_ALPHA=0 or passive
+    //    layered tool overlays) remain above it. Those must NOT hide the battery bar, whereas an
+    //    opaque fullscreen window above non-topmost Shell_TrayWnd MUST hide it.
+    ShowWindow(app.get(), SW_HIDE);
+    Window alphaZero(CreateWindowExW(WS_EX_LAYERED, L"TestFullscreenApp", L"", WS_POPUP | WS_VISIBLE,
+                                     m.left, m.top, mw - 1, mh, nullptr, nullptr, instance(), nullptr));
+    Window passiveOverlay(CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                          L"TestFullscreenApp", L"", WS_POPUP | WS_VISIBLE,
+                                          m.left, m.top, mw, mh, nullptr, nullptr, instance(), nullptr));
+    Window emptyRegion(CreateWindowExW(0, L"TestFullscreenApp", L"", WS_POPUP | WS_VISIBLE,
+                                       m.left, m.top, mw, mh, nullptr, nullptr, instance(), nullptr));
+    assert(alphaZero && passiveOverlay && emptyRegion);
+    assert(SetLayeredWindowAttributes(alphaZero.get(), 0, 0, LWA_ALPHA));
+    HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
+    assert(emptyRgn);
+    if (!SetWindowRgn(emptyRegion.get(), emptyRgn, FALSE)) {
+        DeleteObject(emptyRgn);
+        assert(false);
+    }
+    SetWindowPos(tray.get(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(tray.get(), HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    sync();
+    assert(IsWindowVisible(barWnd) && orderAbove(barWnd, tray.get()));
+    assert(SetLayeredWindowAttributes(alphaZero.get(), 0, 255, LWA_ALPHA));
+    sync();
+    assert(!IsWindowVisible(barWnd));
+    alphaZero = {};
+    passiveOverlay = {};
+    emptyRegion = {};
+    SetWindowPos(tray.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    sync();
+    assert(IsWindowVisible(barWnd));
 
     // An auto-hidden tray can extend onto the monitor below the primary one.
     SetWindowPos(tray.get(), HWND_TOPMOST, m.left, m.bottom - 2, mw, 48, SWP_NOACTIVATE);

@@ -88,6 +88,23 @@ bool coversRect(const RECT& r, const RECT& target) {
     return r.left <= target.left + 2 && r.top <= target.top + 2 &&
            r.right >= target.right - 2 && r.bottom >= target.bottom - 2;
 }
+bool isTransparentOverlay(HWND w, LONG_PTR exStyle) {
+    if (exStyle & WS_EX_TRANSPARENT)
+        return true;
+    RECT rgn{};
+    if (GetWindowRgnBox(w, &rgn) == NULLREGION)
+        return true;
+    if (exStyle & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(w, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0)
+            return true;
+        constexpr LONG_PTR passiveOverlay = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if ((exStyle & passiveOverlay) == passiveOverlay)
+            return true;
+    }
+    return false;
+}
 // Mirror Shell_TrayWnd's actual Z-order occlusion on its own monitor:
 // Explorer hides the primary taskbar behind fullscreen apps (both topmost and non-topmost) by
 // placing Shell_TrayWnd below them in ZBID_DESKTOP, and reveals it (e.g. on Win key or windowed
@@ -101,7 +118,7 @@ bool taskbarOccluded(HWND tray, HWND bar, RECT monitorRect, RECT trayRect) {
             return false;
         if (w == bar || !IsWindowVisible(w) || IsIconic(w))
             continue;
-        if (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT)
+        if (isTransparentOverlay(w, GetWindowLongPtrW(w, GWL_EXSTYLE)))
             continue;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked)
