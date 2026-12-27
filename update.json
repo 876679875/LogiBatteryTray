@@ -1,8 +1,8 @@
 {
-  "version": "2.5.0.0",
-  "tag": "v2.5",
-  "file": "LogiBatteryTray_v2.5.exe",
-  "url": "https://github.com/876679875/LogiBatteryTray/releases/download/v2.5/LogiBatteryTray_v2.5.exe",
-  "sha256": "241692628f1ec5735035267bb7a53b8a34a507472f57e6dce3949db4dfd5a065",
-  "notes": "- 修复双屏与多屏场景下，主屏全屏时点击副屏任务栏或在副屏打开开始菜单会导致电量横条误显在主屏全屏画面上的问题；改用主屏任务栏 `Shell_TrayWnd` 的真实 Z 轴遮挡判定，确保与主屏任务栏严格同步出现和消失。\n- 修复顶层窗口 Z 轴重排事件（`EVENT_OBJECT_REORDER`）挂载在桌面窗口上被漏筛的问题，主任务栏被系统压下或抬起时立即触发横条同步。"
+  "version": "2.6.0.0",
+  "tag": "v2.6",
+  "file": "LogiBatteryTray_v2.6.exe",
+  "url": "https://github.com/876679875/LogiBatteryTray/releases/download/v2.6/LogiBatteryTray_v2.6.exe",
+  "sha256": "f512dfe27c7d207e8380326e81e4701510c08ccc99a3359f5c6b988ad52a7b7c",
+  "notes": "- 修复多设备启动漏检、接收器解除配对残留及旧版 HID++ 协议（`0x1000` / `0x1001`）充电与满电状态识别错误。\n- 加固在线更新与升级迁移：修复 CDN 竞速超时误报、慢代理阻塞镜像回退、残留 `.part` 临时文件卡死重试，以及跨目录升级配置时间戳与开机自启回退保护。\n- 修复上下双屏自动隐藏任务栏横条错位、Win10 垂直任务栏自动回退托盘图标、横条拖动松手粘连、选色期间重入设备管理错改设备颜色与多设备低电量通知截断问题。"
 }
